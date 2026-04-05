@@ -1,61 +1,95 @@
 """DSPy signatures used by the Websets pipeline."""
 
+from __future__ import annotations
+
+from typing import Literal
+
 import dspy
 
 
 class ParseQuery(dspy.Signature):
-    """
-    Parse a natural language webset query into structured search parameters.
-    Think carefully about what makes a result genuinely qualify - the criteria
-    should be precise enough to filter false positives.
-    """
+    """Parse a natural language query into a structured webset configuration."""
 
-    user_query: str = dspy.InputField()
-    search_query: str = dspy.OutputField(
-        desc="Optimized semantic search query for Exa (concise, descriptive)"
+    query: str = dspy.InputField()
+    entity_type: str = dspy.OutputField(
+        desc="The type of entity to find, e.g. 'B2B SaaS startup', 'AI researcher', 'venture capital firm'"
     )
-    criteria: str = dspy.OutputField(
-        desc=(
-            "Clear, specific criteria a page must satisfy to be included. "
-            "Include what to look for AND what should disqualify a result."
-        )
+    criteria_items: list[str] = dspy.OutputField(
+        desc="List of atomic, verifiable criteria statements that a matching entity must satisfy. Each should be independently checkable."
     )
     enrichment_fields: list[str] = dspy.OutputField(
-        desc=(
-            "Specific data fields to extract from each matching page, "
-            "e.g. ['founder name', 'funding amount', 'HQ city', 'founding year']. "
-            "Return an empty list if no enrichment is needed."
-        )
+        desc="List of specific data fields to extract for each matched entity, e.g. 'founding year', 'number of employees', 'CEO name'"
+    )
+    seed_queries: list[str] = dspy.OutputField(
+        desc="6-10 diverse initial web search queries to discover candidate entities"
     )
 
 
-class AnalyzeResult(dspy.Signature):
-    """
-    Analyze a web page to verify it matches the webset criteria and extract
-    enrichment data. The content field may be very large - use it carefully,
-    loading only the sections relevant to each decision.
-    """
+class GenerateSearchQueries(dspy.Signature):
+    """Generate diverse web search queries to find more candidate entities, avoiding duplicates."""
 
-    criteria: str = dspy.InputField(
-        desc="The criteria a page must meet to be included in the webset"
+    entity_type: str = dspy.InputField()
+    criteria_summary: str = dspy.InputField(desc="Summary of what we're looking for")
+    known_entities: list[str] = dspy.InputField(desc="Names of entities already discovered, to help avoid duplicates")
+    previous_queries: list[str] = dspy.InputField(desc="Search queries already used")
+    num_queries: int = dspy.InputField(desc="How many new queries to generate")
+    queries: list[str] = dspy.OutputField(
+        desc="New diverse search queries using different angles, operators, and perspectives"
     )
-    enrichment_fields: list[str] = dspy.InputField(
-        desc="Specific data fields to extract from the page"
-    )
-    url: str = dspy.InputField()
-    title: str = dspy.InputField()
-    content: str = dspy.InputField(desc="Full page text - may be very large")
 
-    matches: bool = dspy.OutputField(
-        desc="True if this page genuinely satisfies all criteria"
+
+class ExtractEntities(dspy.Signature):
+    """Extract named entities from search results. Each entity should be a real-world named thing matching the entity type."""
+
+    entity_type: str = dspy.InputField()
+    search_results: str = dspy.InputField(desc="JSON array of search results with title, url, snippet fields")
+    entities: list[dict] = dspy.OutputField(
+        desc="List of extracted entities, each with: name (str), url (str, canonical homepage or profile URL), description (str, 1-2 sentence description of the entity)"
     )
-    reason: str = dspy.OutputField(
-        desc="One-sentence explanation of the verification decision"
+
+
+class VerifyCriterion(dspy.Signature):
+    """Determine if a specific entity satisfies a single criterion based on evidence."""
+
+    entity_name: str = dspy.InputField()
+    entity_url: str = dspy.InputField()
+    criterion: str = dspy.InputField(desc="The specific criterion to verify")
+    evidence: str = dspy.InputField(desc="JSON array of evidence items (title, url, snippet) about this entity")
+    verdict: Literal["yes", "no", "uncertain"] = dspy.OutputField()
+    confidence: float = dspy.OutputField(desc="Confidence 0.0-1.0")
+    reasoning: str = dspy.OutputField(desc="Brief explanation of the verdict")
+    needs_more_evidence: bool = dspy.OutputField(desc="Whether more search evidence would help")
+
+
+class ExtractField(dspy.Signature):
+    """Extract a specific data field value for an entity from evidence."""
+
+    entity_name: str = dspy.InputField()
+    field_name: str = dspy.InputField(desc="The field to extract")
+    field_description: str = dspy.InputField(desc="Description of what this field means")
+    evidence: str = dspy.InputField(desc="JSON array of evidence items about this entity")
+    value: str = dspy.OutputField(desc="The extracted value, or 'unknown' if not found in evidence")
+    source_url: str = dspy.OutputField(desc="URL of the evidence that contained this value, or '' if unknown")
+
+
+class VerifyProposal(dspy.Signature):
+    """Verify whether an entity matches all required criteria. Use search tools to gather evidence, then verify each criterion."""
+
+    entity_name: str = dspy.InputField()
+    entity_url: str = dspy.InputField()
+    entity_description: str = dspy.InputField()
+    criteria: str = dspy.InputField(desc="JSON list of criteria to verify")
+    verdict: str = dspy.OutputField(desc="'matched', 'rejected', or 'uncertain'")
+    confidence: float = dspy.OutputField(desc="Overall confidence 0.0-1.0")
+    criteria_results: str = dspy.OutputField(
+        desc="JSON object mapping criterion text to {verdict, confidence, reasoning}"
     )
-    confidence: float = dspy.OutputField(desc="Confidence in the decision, 0.0 to 1.0")
-    enrichments: dict = dspy.OutputField(
-        desc=(
-            "Extracted field values as {field: value}. "
-            "Use null for fields not found on the page."
-        )
-    )
+
+
+class EnrichProposal(dspy.Signature):
+    """Extract enrichment field values for a verified entity. Use search tools to find data."""
+
+    entity_name: str = dspy.InputField()
+    entity_url: str = dspy.InputField()
+    fields: str = dspy.InputField(desc="JSON list of field names to extract")
+    enrichments: str = dspy.OutputField(desc="JSON object mapping field name to extracted value")
