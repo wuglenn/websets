@@ -11,20 +11,25 @@ class ParseQuery(dspy.Signature):
     """Parse a natural language query into a structured webset configuration.
 
     Keep outputs terse and point-form. Prefer short noun phrases over sentences.
+    Resolve relative date references against current_date and rewrite them as
+    explicit dates or date ranges.
     """
 
     query: str = dspy.InputField()
+    current_date: str = dspy.InputField(
+        desc="Today's date, used to resolve relative date references such as 'today', 'this year', 'last quarter', or 'recently'"
+    )
     entity_type: str = dspy.OutputField(
         desc="Short entity type phrase, e.g. 'B2B SaaS startup', 'AI researcher', 'venture capital firm'"
     )
     criteria_items: list[str] = dspy.OutputField(
-        desc="List of atomic, verifiable criteria in concise point form. Use short phrases, not full sentences. Each should be independently checkable."
+        desc="List of atomic, verifiable criteria in concise point form. Use short phrases, not full sentences. Each should be independently checkable. If the query references time, make the criterion explicit with a concrete year, date, or date range instead of relative wording."
     )
     enrichment_fields: list[str] = dspy.OutputField(
         desc="List of specific enrichment field labels in concise point form, e.g. 'founding year', 'headcount', 'CEO name'. Keep labels short."
     )
     seed_queries: list[str] = dspy.OutputField(
-        desc="6-10 diverse initial web search queries to discover candidate entities"
+        desc="6-10 diverse initial web search queries to discover candidate entities. Preserve any time constraints using explicit dates or years instead of relative wording."
     )
 
 
@@ -32,12 +37,13 @@ class GenerateSearchQueries(dspy.Signature):
     """Generate diverse web search queries to find more candidate entities, avoiding duplicates."""
 
     entity_type: str = dspy.InputField()
+    current_date: str = dspy.InputField(desc="Today's date for resolving any relative time references")
     criteria_summary: str = dspy.InputField(desc="Summary of what we're looking for")
     known_entities: list[str] = dspy.InputField(desc="Names of entities already discovered, to help avoid duplicates")
     previous_queries: list[str] = dspy.InputField(desc="Search queries already used")
     num_queries: int = dspy.InputField(desc="How many new queries to generate")
     queries: list[str] = dspy.OutputField(
-        desc="New diverse search queries using different angles, operators, and perspectives"
+        desc="New diverse search queries using different angles, operators, and perspectives. Keep any time constraints explicit with concrete dates, years, or date ranges."
     )
 
 
@@ -88,6 +94,7 @@ class VerifyProposal(dspy.Signature):
     entity_name: str = dspy.InputField()
     entity_url: str = dspy.InputField()
     entity_description: str = dspy.InputField()
+    current_date: str = dspy.InputField(desc="Today's date for interpreting any time-sensitive criteria")
     criteria: str = dspy.InputField(desc="JSON list of criteria to verify")
     verdict: str = dspy.OutputField(desc="'matched', 'rejected', or 'uncertain'")
     confidence: float = dspy.OutputField(desc="Overall confidence 0.0-1.0")

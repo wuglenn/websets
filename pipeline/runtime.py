@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-from datetime import date
 from typing import Any
 
 import aiohttp
@@ -87,10 +86,9 @@ def configure_lms(family: str = DEFAULT_MODEL_FAMILY) -> tuple[dspy.LM, dspy.LM,
 
 
 # Initialise at import time (sync — safe to call dspy.configure here).
-# The date is baked into the global instructions once at server start.
+# Time-sensitive context is passed explicitly as signature inputs per request.
 _primary_lm, _sub_lm, _helper_lm = configure_lms(DEFAULT_MODEL_FAMILY)
-_today = date.today().strftime("%B %d, %Y")
-dspy.configure(lm=_primary_lm, instructions=f"Today's date is {_today}.")
+dspy.configure(lm=_primary_lm)
 
 # ── Async search implementations ──────────────────────────────────────────────
 # Defined before _build_modules so the sync wrappers are available as tool refs.

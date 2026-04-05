@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from datetime import date
 from typing import Any, AsyncGenerator
 
 import dspy
@@ -45,6 +46,11 @@ from .utils import (
 _DONE = object()
 
 
+def _current_date_text() -> str:
+    """Return today's date in a model-friendly format."""
+    return date.today().strftime("%B %d, %Y")
+
+
 # ── Public entry point ────────────────────────────────────────────────────────
 
 async def run_webset(
@@ -69,6 +75,7 @@ async def run_webset(
     """
     pipeline_start = time.perf_counter()
     log.info("run_webset - query=%r count=%d family=%s", query, count, model_family)
+    current_date = _current_date_text()
 
     # ── 1. Parse query ────────────────────────────────────────────────────────
     yield {"type": "status", "message": "Parsing query…"}
@@ -78,6 +85,7 @@ async def run_webset(
             model_family=model_family,
             criteria_override=criteria_override,
             enrichment_override=enrichment_override,
+            current_date=current_date,
         )
     except Exception as exc:
         log.exception("Query parsing failed: %s", exc)
@@ -111,6 +119,7 @@ async def run_webset(
                 criteria=criteria,
                 seed_queries=seed_queries,
                 count=count,
+                current_date=current_date,
                 proposal_queue=proposal_queue,
                 event_queue=event_queue,
             )),
@@ -121,6 +130,7 @@ async def run_webset(
                 verified_queue=verified_queue,
                 criteria=criteria,
                 event_queue=event_queue,
+                current_date=current_date,
                 concurrency=VERIFIER_CONCURRENCY,
             )),
             asyncio.create_task(_enricher_pool(
@@ -189,16 +199,18 @@ async def parse_webset_query(
     model_family: str = DEFAULT_MODEL_FAMILY,
     criteria_override: list[str] | None = None,
     enrichment_override: list[str] | None = None,
+    current_date: str | None = None,
 ) -> dict[str, Any]:
     """Parse a natural-language query into a Websets configuration."""
 
+    current_date = current_date or _current_date_text()
     log.info("parse_webset_query - query=%r family=%s", query, model_family)
 
     modules = get_modules(model_family)
     loop = asyncio.get_running_loop()
     parsed = await loop.run_in_executor(
         None,
-        lambda: modules["parse_query"](query=query),
+        lambda: modules["parse_query"](query=query, current_date=current_date),
     )
 
     entity_type: str = str(parsed.entity_type or "entity")
@@ -226,6 +238,7 @@ async def _proposal_loop(
     criteria: list[Criterion],
     seed_queries: list[str],
     count: int,
+    current_date: str,
     proposal_queue: asyncio.Queue,
     event_queue: asyncio.Queue,
 ) -> None:
@@ -252,6 +265,7 @@ async def _proposal_loop(
                     None,
                     lambda: modules["generate_queries"](
                         entity_type=entity_type,
+                        current_date=current_date,
                         criteria_summary=criteria_summary,
                         known_entities=known_names[:20],
                         previous_queries=used_queries[-20:],
@@ -369,6 +383,7 @@ async def _verifier_pool(
     verified_queue: asyncio.Queue,
     criteria: list[Criterion],
     event_queue: asyncio.Queue,
+    current_date: str,
     concurrency: int,
 ) -> None:
     """Spawn N workers that each consume from proposal_queue and verify entities."""
@@ -396,7 +411,7 @@ async def _verifier_pool(
             item = await wq.get()
             if item is _DONE:
                 break
-            await _verify_one(loop, modules, item, criteria, verified_queue, event_queue)
+            await _verify_one(loop, modules, item, criteria, verified_queue, event_queue, current_date)
 
         pending_workers -= 1
         if pending_workers == 0:
@@ -417,6 +432,7 @@ async def _verify_one(
     criteria: list[Criterion],
     verified_queue: asyncio.Queue,
     event_queue: asyncio.Queue,
+    current_date: str,
 ) -> None:
     """Verify a single proposal using verify_agent (ReAct)."""
 
@@ -432,6 +448,7 @@ async def _verify_one(
                 entity_name=proposal.name,
                 entity_url=proposal.url,
                 entity_description=proposal.description,
+                current_date=current_date,
                 criteria=criteria_json,
             ),
         )
