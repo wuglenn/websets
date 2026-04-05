@@ -326,6 +326,7 @@ async def _proposal_loop(
             known_names.append(name)
             total_proposed += 1
             log.info("[proposal] Queued #%d: %r (%s)", total_proposed, name, url)
+            await event_queue.put(_proposal_event(proposal))  # show immediately in UI
             await proposal_queue.put(proposal)
 
     # Signal verifiers that no more proposals are coming
