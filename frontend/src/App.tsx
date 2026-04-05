@@ -272,6 +272,13 @@ export default function App() {
   // Criteria columns: whatever the current draft says
   const criteriaCols = criteriaDraft
 
+  // Sort: matched → pending → everything else (greyed, sunk to bottom)
+  const sortedProposals = useMemo(() => {
+    const rank = (s: ProposalRow['status']) =>
+      s === 'matched' ? 0 : s === 'pending' ? 1 : 2
+    return [...proposals].sort((a, b) => rank(a.status) - rank(b.status))
+  }, [proposals])
+
   // ── WebSocket ──────────────────────────────────────────────────────────
 
   const connect = useCallback(() => {
@@ -447,7 +454,7 @@ export default function App() {
                 </tr>
               </thead>
               <tbody>
-                {proposals.map((row, i) => (
+                {sortedProposals.map((row, i) => (
                   <ProposalRowComp
                     key={row.proposal_id}
                     row={row}
@@ -629,6 +636,7 @@ function ProposalRowComp({
 
   const isPending = row.status === 'pending'
   const isMatched = row.status === 'matched'
+  const isNoMatch = row.status === 'rejected' || row.status === 'uncertain' || row.status === 'error'
 
   return (
     <tr
@@ -638,8 +646,10 @@ function ProposalRowComp({
         isMatched
           ? 'bg-white hover:bg-green-50/30'
           : isPending
-            ? 'bg-white opacity-60'
-            : 'bg-white opacity-50 hover:opacity-80',
+            ? 'bg-gray-50/40 opacity-70'
+            : isNoMatch
+              ? 'bg-gray-50/60 opacity-40 hover:opacity-60'
+              : 'bg-white',
       )}
     >
       {/* # */}

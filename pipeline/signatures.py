@@ -39,12 +39,19 @@ class GenerateSearchQueries(dspy.Signature):
 
 
 class ExtractEntities(dspy.Signature):
-    """Extract named entities from search results. Each entity should be a real-world named thing matching the entity type."""
+    """Extract named real-world entities from search results.
+
+    An entity is a specific named thing in the world (a company, person, organization, product, etc.)
+    that matches the requested entity_type. It is NOT a web page, article, blog post, news story,
+    search result, or piece of content — those are just evidence. Extract only the subjects being
+    written about, never the articles themselves. Each entity must have a clear proper name and a
+    canonical homepage or profile URL (not an article URL).
+    """
 
     entity_type: str = dspy.InputField()
     search_results: str = dspy.InputField(desc="JSON array of search results with title, url, snippet fields")
     entities: list[dict] = dspy.OutputField(
-        desc="List of extracted entities, each with: name (str), url (str, canonical homepage or profile URL), description (str, 1-2 sentence description of the entity)"
+        desc="List of extracted entities, each with: name (str, the entity's proper name), url (str, canonical homepage or profile URL — not an article URL), description (str, 1-2 sentence description of the entity itself)"
     )
 
 
