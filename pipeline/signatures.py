@@ -91,5 +91,5 @@ class EnrichProposal(dspy.Signature):
 
     entity_name: str = dspy.InputField()
     entity_url: str = dspy.InputField()
-    fields: str = dspy.InputField(desc="JSON list of field names to extract")
+    field_names: str = dspy.InputField(desc="JSON list of field names to extract")
     enrichments: str = dspy.OutputField(desc="JSON object mapping field name to extracted value")

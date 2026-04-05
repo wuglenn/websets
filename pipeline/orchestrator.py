@@ -511,7 +511,7 @@ async def _enrich_one(
             lambda: modules["enrich_agent"](
                 entity_name=proposal.name,
                 entity_url=proposal.url,
-                fields=fields_json,
+                field_names=fields_json,
             ),
         )
 
