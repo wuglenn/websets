@@ -135,7 +135,7 @@ async def _async_search_brave(queries: list[str]) -> str:
             try:
                 async with session.get(
                     "https://api.search.brave.com/res/v1/web/search",
-                    params={"q": q, "count": 5, "extra_snippets": True},
+                    params={"q": q, "count": 5, "extra_snippets": 1},
                     headers={
                         "X-Subscription-Token": api_key,
                         "Accept": "application/json",
