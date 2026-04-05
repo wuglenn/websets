@@ -255,6 +255,12 @@ def _build_modules(primary_lm: dspy.LM, sub_lm: dspy.LM, helper_lm: dspy.LM) -> 
             "verdict": out.verdict,
             "confidence": float(out.confidence),
             "reasoning": out.reasoning,
+            "source_url": out.source_url,
+            "source_title": out.source_title,
+            "articles": ([{
+                "url": out.source_url,
+                "title": out.source_title,
+            }] if out.source_url or out.source_title else []),
             "needs_more_evidence": bool(out.needs_more_evidence),
         })
 
@@ -279,6 +285,11 @@ def _build_modules(primary_lm: dspy.LM, sub_lm: dspy.LM, helper_lm: dspy.LM) -> 
         return json.dumps({
             "value": out.value,
             "source_url": out.source_url,
+            "source_title": out.source_title,
+            "articles": ([{
+                "url": out.source_url,
+                "title": out.source_title,
+            }] if out.source_url or out.source_title else []),
         })
 
     _verify_agent = dspy.ReAct(

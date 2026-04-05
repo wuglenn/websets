@@ -38,7 +38,7 @@ from .utils import (
     clamp_confidence,
     normalize_criteria_results,
     normalize_enrichments,
-    proposal_dedup_key,
+    proposal_dedup_keys,
     safe_json_loads,
 )
 
@@ -338,10 +338,10 @@ async def _proposal_loop(
             if not name:
                 continue
 
-            dedup_key = proposal_dedup_key(name, url)
-            if dedup_key in seen_keys:
+            dedup_keys = proposal_dedup_keys(name, url)
+            if dedup_keys and any(key in seen_keys for key in dedup_keys):
                 continue
-            seen_keys.add(dedup_key)
+            seen_keys.update(dedup_keys)
 
             # Build evidence list from the search results that found this entity
             evidence = [
@@ -585,6 +585,15 @@ def _proposal_event(proposal: Proposal) -> dict:
         "name": proposal.name,
         "url": proposal.url,
         "description": proposal.description,
+        "evidence": [
+            {
+                "url": item.url,
+                "title": item.title,
+                "snippet": item.snippet,
+                "source": item.source,
+            }
+            for item in proposal.evidence
+        ],
         "entity_type": proposal.entity_type,
         "status": proposal.status,
         "confidence": proposal.confidence,

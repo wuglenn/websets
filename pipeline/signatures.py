@@ -23,7 +23,7 @@ class ParseQuery(dspy.Signature):
         desc="Short entity type phrase, e.g. 'B2B SaaS startup', 'AI researcher', 'venture capital firm'"
     )
     criteria_items: list[str] = dspy.OutputField(
-        desc="List of atomic, verifiable criteria in concise point form. Use short phrases, not full sentences. Each should be independently checkable. If the query references time, make the criterion explicit with a concrete year, date, or date range instead of relative wording."
+        desc="List of atomic, verifiable criteria in concise point form. Use short phrases, not full sentences. Each should be independently checkable. If the query references time such as 'upcoming', 'soon to', 'before', 'between', make the criterion explicit with a concrete year, date, or date range instead of relative wording."
     )
     enrichment_fields: list[str] = dspy.OutputField(
         desc="List of specific enrichment field labels in concise point form, e.g. 'founding year', 'headcount', 'CEO name'. Keep labels short."
@@ -74,6 +74,8 @@ class VerifyCriterion(dspy.Signature):
     verdict: Literal["yes", "no", "uncertain"] = dspy.OutputField()
     confidence: float = dspy.OutputField(desc="Confidence 0.0-1.0")
     reasoning: str = dspy.OutputField(desc="Brief explanation of the verdict")
+    source_url: str = dspy.OutputField(desc="URL of the strongest evidentiary article supporting this verdict, or '' if unavailable")
+    source_title: str = dspy.OutputField(desc="Title of the strongest evidentiary article supporting this verdict, or '' if unavailable")
     needs_more_evidence: bool = dspy.OutputField(desc="Whether more search evidence would help")
 
 
@@ -86,6 +88,7 @@ class ExtractField(dspy.Signature):
     evidence: str = dspy.InputField(desc="JSON array of evidence items about this entity")
     value: str = dspy.OutputField(desc="The extracted value, or 'unknown' if not found in evidence")
     source_url: str = dspy.OutputField(desc="URL of the evidence that contained this value, or '' if unknown")
+    source_title: str = dspy.OutputField(desc="Title of the evidence article that contained this value, or '' if unknown")
 
 
 class VerifyProposal(dspy.Signature):
@@ -99,7 +102,7 @@ class VerifyProposal(dspy.Signature):
     verdict: str = dspy.OutputField(desc="'matched', 'rejected', or 'uncertain'")
     confidence: float = dspy.OutputField(desc="Overall confidence 0.0-1.0")
     criteria_results: str = dspy.OutputField(
-        desc="JSON object mapping criterion text to {verdict, confidence, reasoning}"
+        desc="JSON object mapping criterion text to {verdict, confidence, reasoning, articles}. articles must be a list of evidentiary article objects with url and title fields."
     )
 
 
@@ -109,4 +112,6 @@ class EnrichProposal(dspy.Signature):
     entity_name: str = dspy.InputField()
     entity_url: str = dspy.InputField()
     field_names: str = dspy.InputField(desc="JSON list of field names to extract")
-    enrichments: str = dspy.OutputField(desc="JSON object mapping field name to extracted value")
+    enrichments: str = dspy.OutputField(
+        desc="JSON object mapping field name to {value, articles}. articles must be a list of evidentiary article objects with url and title fields."
+    )

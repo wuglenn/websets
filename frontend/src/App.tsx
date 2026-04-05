@@ -17,10 +17,28 @@ type ParsedEvent = {
 
 type ParsePreview = Omit<ParsedEvent, 'type'>
 
+type ArticleRef = {
+  url: string
+  title: string
+}
+
+type EvidenceItem = {
+  url: string
+  title: string
+  snippet: string
+  source: string
+}
+
 type CriterionResult = {
   verdict: string
   confidence: number
   reasoning: string
+  articles?: ArticleRef[]
+}
+
+type EnrichmentEntry = {
+  value: string | null
+  articles?: ArticleRef[]
 }
 
 type ProposalRow = {
@@ -28,14 +46,20 @@ type ProposalRow = {
   name: string
   url: string
   description: string
+  evidence?: EvidenceItem[]
   entity_type: string
   status: 'pending' | 'matched' | 'rejected' | 'uncertain' | 'error'
   confidence: number
   criteria_results: Record<string, CriterionResult>
-  enrichments: Record<string, string | null>
+  enrichments: Record<string, EnrichmentEntry | string | null>
 }
 
 type Phase = 'idle' | 'running' | 'done' | 'error'
+type CellModalState =
+  | { type: 'result'; proposalId: string }
+  | { type: 'criterion'; proposalId: string; criterion: string }
+  | { type: 'enrichment'; proposalId: string; field: string }
+  | null
 
 const MAX_RESULT_COUNT = 50
 const PARSE_DEBOUNCE_MS = 500
@@ -66,14 +90,24 @@ function mergeColumns(existing: string[], incoming: string[]): string[] {
 }
 
 function getEnrichValue(
-  enrichments: Record<string, string | null> | undefined,
+  enrichments: Record<string, EnrichmentEntry | string | null> | undefined,
   column: string,
-): string | null | undefined {
+): EnrichmentEntry | undefined {
   if (!enrichments) return undefined
-  if (column in enrichments) return enrichments[column]
+
+  const normalizeEntry = (value: EnrichmentEntry | string | null | undefined): EnrichmentEntry | undefined => {
+    if (value == null) return undefined
+    if (typeof value === 'string') return { value, articles: [] }
+    return {
+      value: value.value ?? null,
+      articles: Array.isArray(value.articles) ? value.articles : [],
+    }
+  }
+
+  if (column in enrichments) return normalizeEntry(enrichments[column])
   const target = normalizeKey(column)
   for (const [k, v] of Object.entries(enrichments)) {
-    if (normalizeKey(k) === target) return v
+    if (normalizeKey(k) === target) return normalizeEntry(v)
   }
   return undefined
 }
@@ -83,12 +117,36 @@ function getCriterionResult(
   criterion: string,
 ): CriterionResult | undefined {
   if (!criteria_results) return undefined
-  if (criterion in criteria_results) return criteria_results[criterion]
+
+  const normalizeResult = (value: CriterionResult | undefined): CriterionResult | undefined => {
+    if (!value) return undefined
+    return {
+      verdict: value.verdict ?? '',
+      confidence: value.confidence ?? 0,
+      reasoning: value.reasoning ?? '',
+      articles: Array.isArray(value.articles) ? value.articles : [],
+    }
+  }
+
+  if (criterion in criteria_results) return normalizeResult(criteria_results[criterion])
   const target = normalizeKey(criterion)
   for (const [k, v] of Object.entries(criteria_results)) {
-    if (normalizeKey(k) === target) return v
+    if (normalizeKey(k) === target) return normalizeResult(v)
   }
   return undefined
+}
+
+function articleLabel(article: ArticleRef) {
+  if (article.title?.trim()) return article.title.trim()
+  try {
+    return new URL(article.url).hostname.replace(/^www\./, '')
+  } catch {
+    return article.url
+  }
+}
+
+function countLabel(count: number, noun = 'source') {
+  return `${count} ${noun}${count === 1 ? '' : 's'}`
 }
 
 // ── Tiny UI primitives ─────────────────────────────────────────────────────
@@ -105,6 +163,53 @@ function StatusDot({ status }: { status: ProposalRow['status'] }) {
     <span
       className={cn('inline-block size-1.5 rounded-full flex-shrink-0', styles[status] ?? styles.pending)}
     />
+  )
+}
+
+function SourceList({ articles }: { articles?: ArticleRef[] }) {
+  if (!articles?.length) {
+    return <p className="text-[12px] text-gray-400">No sources attached.</p>
+  }
+
+  return (
+    <div className="mt-3 flex flex-col gap-2">
+      {articles.map((article, idx) => (
+        <a
+          key={`${article.url}-${idx}`}
+          href={article.url}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="rounded-lg border border-gray-200 px-3 py-2 text-[12px] text-gray-600 transition-colors hover:border-blue-200 hover:text-blue-600"
+        >
+          <span className="flex items-center gap-2">
+            <ExternalLink className="size-3 flex-shrink-0" />
+            <span className="truncate font-medium">{articleLabel(article)}</span>
+          </span>
+          {article.url && (
+            <span className="mt-1 block truncate text-[11px] text-gray-400">{article.url}</span>
+          )}
+        </a>
+      ))}
+    </div>
+  )
+}
+
+function ResultCellContent({ row }: { row: ProposalRow }) {
+  const hostname = (() => {
+    try { return new URL(row.url).hostname.replace(/^www\./, '') }
+    catch { return row.url }
+  })()
+  const sourceCount = row.evidence?.length ?? 0
+
+  return (
+    <div className="flex items-start gap-1.5">
+      <StatusDot status={row.status} />
+      <div className="min-w-0">
+        <span className="block truncate font-medium leading-snug text-gray-800">{row.name}</span>
+        {hostname && <span className="block truncate text-[11px] text-gray-400">{hostname}</span>}
+        <span className="mt-1 block text-[10px] text-gray-400">{countLabel(sourceCount)}</span>
+      </div>
+    </div>
   )
 }
 
@@ -143,11 +248,21 @@ function VerdictCell({ result, pending }: { result?: CriterionResult; pending: b
         </div>
         <span className="text-[10px] tabular-nums text-gray-400">{pct}%</span>
       </div>
-      {result.reasoning && (
-        <span className="text-[10px] text-gray-400 leading-snug line-clamp-2 mt-0.5">
-          {result.reasoning}
-        </span>
+      <span className="text-[10px] text-gray-400">{countLabel(result.articles?.length ?? 0)}</span>
+    </div>
+  )
+}
+
+function EnrichmentCellContent({ entry }: { entry?: EnrichmentEntry }) {
+  const value = entry?.value
+  return (
+    <div className="flex flex-col gap-1">
+      {value != null && String(value) !== 'null' && String(value).trim() !== '' ? (
+        <span className="text-[12px] text-gray-600 line-clamp-2">{String(value)}</span>
+      ) : (
+        <span className="text-gray-200 text-[12px]">-</span>
       )}
+      <span className="text-[10px] text-gray-400">{countLabel(entry?.articles?.length ?? 0)}</span>
     </div>
   )
 }
@@ -270,6 +385,7 @@ export default function App() {
   const [criteriaDraft, setCriteriaDraft] = useState<string[]>([])
   const [enrichmentDraft, setEnrichmentDraft] = useState<string[]>([])
   const [isParsingDrafts, setIsParsingDrafts] = useState(false)
+  const [selectedCell, setSelectedCell] = useState<CellModalState>(null)
 
   const wsRef = useRef<WebSocket | null>(null)
   const parseRequestRef = useRef(0)
@@ -298,6 +414,27 @@ export default function App() {
       s === 'matched' ? 0 : s === 'pending' ? 1 : 2
     return [...proposals].sort((a, b) => rank(a.status) - rank(b.status))
   }, [proposals])
+
+  const selectedProposal = useMemo(
+    () => (selectedCell ? proposals.find((row) => row.proposal_id === selectedCell.proposalId) ?? null : null),
+    [proposals, selectedCell],
+  )
+  const selectedCriterionResult = useMemo(
+    () => (
+      selectedCell?.type === 'criterion' && selectedProposal
+        ? getCriterionResult(selectedProposal.criteria_results, selectedCell.criterion)
+        : undefined
+    ),
+    [selectedCell, selectedProposal],
+  )
+  const selectedEnrichmentEntry = useMemo(
+    () => (
+      selectedCell?.type === 'enrichment' && selectedProposal
+        ? getEnrichValue(selectedProposal.enrichments, selectedCell.field)
+        : undefined
+    ),
+    [selectedCell, selectedProposal],
+  )
 
   // ── WebSocket ──────────────────────────────────────────────────────────
 
@@ -436,6 +573,7 @@ export default function App() {
     setStatusMsg('Connecting…')
     setEntityType('')
     setProposals([])
+    setSelectedCell(null)
 
     const payload = {
       query: query.trim(),
@@ -533,6 +671,13 @@ export default function App() {
                     index={i}
                     criteriaCols={criteriaCols}
                     enrichCols={enrichCols}
+                    onOpenResult={() => setSelectedCell({ type: 'result', proposalId: row.proposal_id })}
+                    onOpenCriterion={(criterion) =>
+                      setSelectedCell({ type: 'criterion', proposalId: row.proposal_id, criterion })
+                    }
+                    onOpenEnrichment={(field) =>
+                      setSelectedCell({ type: 'enrichment', proposalId: row.proposal_id, field })
+                    }
                   />
                 ))}
               </tbody>
@@ -686,6 +831,94 @@ export default function App() {
           </div>
         )}
       </aside>
+
+      {selectedCell && selectedProposal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-gray-900/40 px-4"
+          onClick={() => setSelectedCell(null)}
+        >
+          <div
+            className="w-full max-w-lg rounded-xl bg-white shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-4 border-b border-gray-100 px-5 py-4">
+              <div className="min-w-0">
+                <h2 className="truncate text-[16px] font-semibold text-gray-900">
+                  {selectedProposal.name}
+                </h2>
+                {selectedProposal.url && (
+                  <a
+                    href={selectedProposal.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="mt-1 inline-flex items-center gap-1 text-[12px] text-blue-500 hover:text-blue-600"
+                  >
+                    <ExternalLink className="size-3" />
+                    <span className="truncate">{selectedProposal.url}</span>
+                  </a>
+                )}
+              </div>
+              <button
+                onClick={() => setSelectedCell(null)}
+                className="text-gray-300 transition-colors hover:text-gray-500"
+              >
+                <X className="size-4" />
+              </button>
+            </div>
+            <div className="px-5 py-4">
+              {selectedCell.type === 'result' && (
+                <>
+                  <p className="text-[13px] leading-6 text-gray-600">
+                    {selectedProposal.description || 'No description available.'}
+                  </p>
+                  <SourceList
+                    articles={(selectedProposal.evidence ?? []).map((item) => ({
+                      url: item.url,
+                      title: item.title,
+                    }))}
+                  />
+                </>
+              )}
+
+              {selectedCell.type === 'criterion' && (
+                <>
+                  <p className="text-[12px] font-semibold uppercase tracking-wider text-gray-400">
+                    {selectedCell.criterion}
+                  </p>
+                  <div className="mt-3 flex flex-col gap-2 text-[13px] text-gray-600">
+                    <p>
+                      Verdict:{' '}
+                      <span className="font-medium text-gray-900">
+                        {selectedCriterionResult?.verdict || 'unknown'}
+                      </span>
+                    </p>
+                    <p>
+                      Confidence:{' '}
+                      <span className="font-medium text-gray-900">
+                        {Math.round((selectedCriterionResult?.confidence ?? 0) * 100)}%
+                      </span>
+                    </p>
+                    <p>{selectedCriterionResult?.reasoning || 'No reasoning available.'}</p>
+                  </div>
+                  <SourceList articles={selectedCriterionResult?.articles} />
+                </>
+              )}
+
+              {selectedCell.type === 'enrichment' && (
+                <>
+                  <p className="text-[12px] font-semibold uppercase tracking-wider text-gray-400">
+                    {selectedCell.field}
+                  </p>
+                  <div className="mt-3 text-[13px] text-gray-600">
+                    <p>{selectedEnrichmentEntry?.value || 'No value available.'}</p>
+                  </div>
+                  <SourceList articles={selectedEnrichmentEntry?.articles} />
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }
@@ -697,17 +930,18 @@ function ProposalRowComp({
   index,
   criteriaCols,
   enrichCols,
+  onOpenResult,
+  onOpenCriterion,
+  onOpenEnrichment,
 }: {
   row: ProposalRow
   index: number
   criteriaCols: string[]
   enrichCols: string[]
+  onOpenResult: () => void
+  onOpenCriterion: (criterion: string) => void
+  onOpenEnrichment: (field: string) => void
 }) {
-  const hostname = (() => {
-    try { return new URL(row.url).hostname.replace(/^www\./, '') }
-    catch { return row.url }
-  })()
-
   const isPending = row.status === 'pending'
   const isMatched = row.status === 'matched'
   const isNoMatch = row.status === 'rejected' || row.status === 'uncertain' || row.status === 'error'
@@ -732,54 +966,46 @@ function ProposalRowComp({
       </td>
 
       {/* Result */}
-      <td className="px-3 py-2.5 align-top max-w-[260px]">
-        <div className="flex items-start gap-1.5">
-          <StatusDot status={row.status} />
-          <div className="min-w-0">
-            <span className="font-medium text-gray-800 leading-snug block truncate">{row.name}</span>
-            {hostname && (
-              <a
-                href={row.url}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-0.5 text-[11px] text-gray-400 hover:text-blue-500 transition-colors group/link"
-              >
-                <span className="truncate max-w-[160px]">{hostname}</span>
-                <ExternalLink className="size-2.5 opacity-0 group-hover/link:opacity-100 transition-opacity flex-shrink-0" />
-              </a>
-            )}
-            {row.description && (
-              <span className="text-[11px] text-gray-400 leading-snug line-clamp-2 mt-0.5 block">
-                {row.description}
-              </span>
-            )}
-          </div>
-        </div>
+      <td className="align-top max-w-[260px]">
+        <button
+          onClick={onOpenResult}
+          className="block h-full w-full rounded-md px-3 py-2.5 text-left transition-colors hover:bg-gray-50/60"
+        >
+          <ResultCellContent row={row} />
+        </button>
       </td>
 
       {/* Criteria columns */}
       {criteriaCols.map((c) => (
-        <td key={c} className="px-3 py-2.5 align-top border-l border-gray-100">
-          <VerdictCell
-            result={getCriterionResult(row.criteria_results, c)}
-            pending={isPending}
-          />
+        <td key={c} className="align-top border-l border-gray-100">
+          <button
+            onClick={() => onOpenCriterion(c)}
+            className="block h-full w-full rounded-md px-3 py-2.5 text-left transition-colors hover:bg-gray-50/60"
+          >
+            <VerdictCell
+              result={getCriterionResult(row.criteria_results, c)}
+              pending={isPending}
+            />
+          </button>
         </td>
       ))}
 
       {/* Enrichment columns */}
       {enrichCols.map((c) => {
-        const val = getEnrichValue(row.enrichments, c)
+        const entry = getEnrichValue(row.enrichments, c)
         return (
-          <td key={c} className="px-3 py-2.5 align-top border-l border-gray-200 max-w-[180px]">
-            {val != null && String(val) !== 'null' && String(val).trim() !== '' ? (
-              <span className="text-[12px] text-gray-600 line-clamp-2">{String(val)}</span>
-            ) : (
-              <span className="text-gray-200 text-[12px]">—</span>
-            )}
+          <td key={c} className="align-top border-l border-gray-200 max-w-[180px]">
+            <button
+              onClick={() => onOpenEnrichment(c)}
+              className="block h-full w-full rounded-md px-3 py-2.5 text-left transition-colors hover:bg-gray-50/60"
+            >
+              <EnrichmentCellContent entry={entry} />
+            </button>
           </td>
         )
       })}
     </tr>
   )
 }
+
+
