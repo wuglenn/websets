@@ -70,40 +70,31 @@ async def run_webset(
     pipeline_start = time.perf_counter()
     log.info("run_webset - query=%r count=%d family=%s", query, count, model_family)
 
-    modules = get_modules(model_family)
-    loop = asyncio.get_running_loop()
-
     # ── 1. Parse query ────────────────────────────────────────────────────────
     yield {"type": "status", "message": "Parsing query…"}
     try:
-        parsed = await loop.run_in_executor(
-            None,
-            lambda: modules["parse_query"](query=query),
+        parsed_payload = await parse_webset_query(
+            query=query,
+            model_family=model_family,
+            criteria_override=criteria_override,
+            enrichment_override=enrichment_override,
         )
     except Exception as exc:
         log.exception("Query parsing failed: %s", exc)
         yield {"type": "error", "message": f"Query parsing failed: {exc}"}
         return
 
-    entity_type: str = str(parsed.entity_type or "entity")
-    criteria_texts: list[str] = list(criteria_override or parsed.criteria_items or [])
-    enrichment_fields: list[str] = list(enrichment_override or parsed.enrichment_fields or [])
-    seed_queries: list[str] = list(parsed.seed_queries or [])
+    entity_type = parsed_payload["entity_type"]
+    criteria_texts = parsed_payload["criteria"]
+    enrichment_fields = parsed_payload["enrichment_fields"]
+    seed_queries = parsed_payload["seed_queries"]
 
     criteria: list[Criterion] = [Criterion(text=t) for t in criteria_texts]
 
-    log.info(
-        "Parsed - entity_type=%r criteria=%d fields=%d seeds=%d",
-        entity_type, len(criteria), len(enrichment_fields), len(seed_queries),
-    )
+    yield {"type": "parsed", **parsed_payload}
 
-    yield {
-        "type": "parsed",
-        "entity_type": entity_type,
-        "criteria": criteria_texts,
-        "enrichment_fields": enrichment_fields,
-        "seed_queries": seed_queries,
-    }
+    modules = get_modules(model_family)
+    loop = asyncio.get_running_loop()
 
     # ── 2. Set up inter-loop queues ────────────────────────────────────────────
     proposal_queue: asyncio.Queue[Any] = asyncio.Queue()   # Proposal | _DONE
@@ -192,6 +183,41 @@ async def run_webset(
 
 
 # ── Proposal loop ─────────────────────────────────────────────────────────────
+
+async def parse_webset_query(
+    query: str,
+    model_family: str = DEFAULT_MODEL_FAMILY,
+    criteria_override: list[str] | None = None,
+    enrichment_override: list[str] | None = None,
+) -> dict[str, Any]:
+    """Parse a natural-language query into a Websets configuration."""
+
+    log.info("parse_webset_query - query=%r family=%s", query, model_family)
+
+    modules = get_modules(model_family)
+    loop = asyncio.get_running_loop()
+    parsed = await loop.run_in_executor(
+        None,
+        lambda: modules["parse_query"](query=query),
+    )
+
+    entity_type: str = str(parsed.entity_type or "entity")
+    criteria_texts: list[str] = list(criteria_override or parsed.criteria_items or [])
+    enrichment_fields: list[str] = list(enrichment_override or parsed.enrichment_fields or [])
+    seed_queries: list[str] = list(parsed.seed_queries or [])
+
+    log.info(
+        "Parsed - entity_type=%r criteria=%d fields=%d seeds=%d",
+        entity_type, len(criteria_texts), len(enrichment_fields), len(seed_queries),
+    )
+
+    return {
+        "entity_type": entity_type,
+        "criteria": criteria_texts,
+        "enrichment_fields": enrichment_fields,
+        "seed_queries": seed_queries,
+    }
+
 
 async def _proposal_loop(
     loop: asyncio.AbstractEventLoop,

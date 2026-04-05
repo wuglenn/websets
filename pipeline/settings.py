@@ -18,13 +18,13 @@ MODEL_FAMILIES: dict[str, dict[str, str]] = {
         "helper": "anthropic/claude-haiku-4-5-20251001",
     },
     "gpt": {
-        "primary": "openai/gpt-5.4",
-        "sub": "openai/gpt-5.4-mini",
+        "primary": "openai/gpt-5.4-mini",
+        "sub": "openai/gpt-5.4-nano",
         "helper": "openai/gpt-5.4-nano",
     },
 }
 
-DEFAULT_MODEL_FAMILY = "claude"
+DEFAULT_MODEL_FAMILY = "gpt"
 
 # ── Pipeline constants ─────────────────────────────────────────────────────────
 

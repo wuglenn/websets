@@ -8,17 +8,20 @@ import dspy
 
 
 class ParseQuery(dspy.Signature):
-    """Parse a natural language query into a structured webset configuration."""
+    """Parse a natural language query into a structured webset configuration.
+
+    Keep outputs terse and point-form. Prefer short noun phrases over sentences.
+    """
 
     query: str = dspy.InputField()
     entity_type: str = dspy.OutputField(
-        desc="The type of entity to find, e.g. 'B2B SaaS startup', 'AI researcher', 'venture capital firm'"
+        desc="Short entity type phrase, e.g. 'B2B SaaS startup', 'AI researcher', 'venture capital firm'"
     )
     criteria_items: list[str] = dspy.OutputField(
-        desc="List of atomic, verifiable criteria statements that a matching entity must satisfy. Each should be independently checkable."
+        desc="List of atomic, verifiable criteria in concise point form. Use short phrases, not full sentences. Each should be independently checkable."
     )
     enrichment_fields: list[str] = dspy.OutputField(
-        desc="List of specific data fields to extract for each matched entity, e.g. 'founding year', 'number of employees', 'CEO name'"
+        desc="List of specific enrichment field labels in concise point form, e.g. 'founding year', 'headcount', 'CEO name'. Keep labels short."
     )
     seed_queries: list[str] = dspy.OutputField(
         desc="6-10 diverse initial web search queries to discover candidate entities"

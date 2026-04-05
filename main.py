@@ -30,9 +30,15 @@ from pathlib import Path
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 
-from pipeline import run_webset
+from pipeline import parse_webset_query, run_webset
 from pipeline.settings import DEFAULT_RESULT_COUNT, DEFAULT_MODEL_FAMILY, MAX_RESULT_COUNT
+
+
+class ParseRequest(BaseModel):
+    query: str
+    model_family: str = DEFAULT_MODEL_FAMILY
 
 app = FastAPI(title="Websets")
 
@@ -47,6 +53,23 @@ if (STATIC / "assets").exists():
 @app.get("/", response_class=HTMLResponse)
 async def index():
     return (STATIC / "index.html").read_text(encoding="utf-8")
+
+
+@app.post("/api/parse")
+async def parse_endpoint(payload: ParseRequest):
+    query = payload.query.strip()
+    if not query:
+        return {
+            "entity_type": "",
+            "criteria": [],
+            "enrichment_fields": [],
+            "seed_queries": [],
+        }
+
+    return await parse_webset_query(
+        query=query,
+        model_family=payload.model_family.strip() or DEFAULT_MODEL_FAMILY,
+    )
 
 
 @app.websocket("/ws")

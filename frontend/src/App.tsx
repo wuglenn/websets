@@ -15,6 +15,8 @@ type ParsedEvent = {
   seed_queries: string[]
 }
 
+type ParsePreview = Omit<ParsedEvent, 'type'>
+
 type CriterionResult = {
   verdict: string
   confidence: number
@@ -35,9 +37,12 @@ type ProposalRow = {
 
 type Phase = 'idle' | 'running' | 'done' | 'error'
 
+const MAX_RESULT_COUNT = 50
+const PARSE_DEBOUNCE_MS = 500
+
 const MODEL_FAMILIES = [
   { value: 'claude', label: 'Claude (Sonnet / Haiku)' },
-  { value: 'gpt', label: 'GPT (5.4 / 5.4-mini / 5.4-nano)' },
+  { value: 'gpt', label: 'GPT (5.4-mini / 5.4-nano)' },
 ]
 
 // ── Helpers ────────────────────────────────────────────────────────────────
@@ -165,6 +170,12 @@ function EditableList({
   const [draft, setDraft] = useState('')
   const inputRef = useRef<HTMLInputElement>(null)
 
+  const autoResize = (el: HTMLTextAreaElement | null) => {
+    if (!el) return
+    el.style.height = 'auto'
+    el.style.height = `${el.scrollHeight}px`
+  }
+
   const add = () => {
     const trimmed = draft.trim()
     if (!trimmed) return
@@ -190,17 +201,17 @@ function EditableList({
       {items.map((item, i) => (
         <div key={i} className="flex items-start gap-1.5 group">
           <textarea
+            ref={autoResize}
             rows={1}
             value={item}
             disabled={disabled}
-            onChange={(e) => update(i, e.target.value)}
-            onInput={(e) => {
-              const t = e.currentTarget
-              t.style.height = 'auto'
-              t.style.height = `${t.scrollHeight}px`
+            onChange={(e) => {
+              autoResize(e.currentTarget)
+              update(i, e.target.value)
             }}
+            onInput={(e) => autoResize(e.currentTarget)}
             className={cn(
-              'flex-1 resize-none rounded border border-gray-200 bg-white px-2 py-1',
+              'flex-1 resize-none overflow-hidden rounded border border-gray-200 bg-white px-2 py-1.5',
               'text-[12px] text-gray-700 leading-snug',
               'focus:outline-none focus:ring-1 focus:ring-gray-300',
               'disabled:opacity-50 disabled:cursor-not-allowed',
@@ -251,17 +262,26 @@ function EditableList({
 export default function App() {
   const [query, setQuery] = useState('')
   const [count, setCount] = useState(10)
-  const [modelFamily, setModelFamily] = useState('claude')
+  const [modelFamily, setModelFamily] = useState('gpt')
   const [phase, setPhase] = useState<Phase>('idle')
   const [statusMsg, setStatusMsg] = useState('')
   const [entityType, setEntityType] = useState('')
   const [proposals, setProposals] = useState<ProposalRow[]>([])
   const [criteriaDraft, setCriteriaDraft] = useState<string[]>([])
   const [enrichmentDraft, setEnrichmentDraft] = useState<string[]>([])
-  const [stats, setStats] = useState({ matched: 0, total: 0 })
+  const [isParsingDrafts, setIsParsingDrafts] = useState(false)
 
   const wsRef = useRef<WebSocket | null>(null)
+  const parseRequestRef = useRef(0)
   const isRunning = phase === 'running'
+
+  const stats = useMemo(
+    () => ({
+      total: proposals.length,
+      matched: proposals.filter((row) => row.status === 'matched').length,
+    }),
+    [proposals],
+  )
 
   // Enrichment columns: driven by draft (user intent) + any keys that arrived via proposals
   const enrichCols = useMemo(() => {
@@ -312,10 +332,6 @@ export default function App() {
               updated[idx] = { ...updated[idx], ...row }
               return updated
             }
-            setStats((s) => ({
-              total: s.total + 1,
-              matched: s.matched + (row.status === 'matched' ? 1 : 0),
-            }))
             return [...prev, row]
           })
           break
@@ -356,6 +372,63 @@ export default function App() {
 
   // ── Run / Stop ─────────────────────────────────────────────────────────
 
+  useEffect(() => {
+    if (isRunning) {
+      setIsParsingDrafts(false)
+      return
+    }
+
+    const trimmedQuery = query.trim()
+    const requestId = ++parseRequestRef.current
+
+    if (!trimmedQuery) {
+      setIsParsingDrafts(false)
+      setEntityType('')
+      setCriteriaDraft([])
+      setEnrichmentDraft([])
+      return
+    }
+
+    const controller = new AbortController()
+    const timeoutId = window.setTimeout(async () => {
+      setIsParsingDrafts(true)
+      try {
+        const response = await fetch('/api/parse', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            query: trimmedQuery,
+            model_family: modelFamily,
+          }),
+          signal: controller.signal,
+        })
+
+        if (!response.ok) {
+          throw new Error(`Parse failed with status ${response.status}`)
+        }
+
+        const parsed = (await response.json()) as ParsePreview
+        if (parseRequestRef.current !== requestId) return
+
+        setEntityType(parsed.entity_type ?? '')
+        setCriteriaDraft(parsed.criteria ?? [])
+        setEnrichmentDraft(parsed.enrichment_fields ?? [])
+      } catch (error) {
+        if (controller.signal.aborted || parseRequestRef.current !== requestId) return
+        console.error('Failed to generate criteria/enrichment from query', error)
+      } finally {
+        if (parseRequestRef.current === requestId) {
+          setIsParsingDrafts(false)
+        }
+      }
+    }, PARSE_DEBOUNCE_MS)
+
+    return () => {
+      controller.abort()
+      window.clearTimeout(timeoutId)
+    }
+  }, [query, modelFamily, isRunning])
+
   const run = useCallback(() => {
     if (!query.trim() || isRunning) return
 
@@ -363,7 +436,6 @@ export default function App() {
     setStatusMsg('Connecting…')
     setEntityType('')
     setProposals([])
-    setStats({ matched: 0, total: 0 })
 
     const payload = {
       query: query.trim(),
@@ -470,7 +542,7 @@ export default function App() {
       </div>
 
       {/* ── Right: Sidebar ─────────────────────────────────────────────── */}
-      <aside className="w-72 flex-shrink-0 border-l border-gray-200 flex flex-col bg-white overflow-y-auto">
+      <aside className="w-96 flex-shrink-0 border-l border-gray-200 flex flex-col bg-white overflow-y-auto">
         {/* Branding */}
         <div className="px-4 pt-4 pb-3 border-b border-gray-100 flex-shrink-0">
           <span className="text-[15px] font-semibold tracking-tight text-gray-900">Websets</span>
@@ -563,9 +635,11 @@ export default function App() {
               <input
                 type="number"
                 min={1}
-                max={500}
+                max={MAX_RESULT_COUNT}
                 value={count}
-                onChange={(e) => setCount(Math.max(1, Math.min(500, +e.target.value || 10)))}
+                onChange={(e) =>
+                  setCount(Math.max(1, Math.min(MAX_RESULT_COUNT, +e.target.value || 10)))
+                }
                 disabled={isRunning}
                 className={cn(
                   'w-16 rounded border border-gray-200 bg-gray-50 px-2 py-1.5',
