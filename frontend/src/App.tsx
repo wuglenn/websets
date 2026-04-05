@@ -9,28 +9,37 @@ const cn = (...args: Parameters<typeof clsx>) => twMerge(clsx(...args))
 
 type ParsedEvent = {
   type: 'parsed'
-  search_query: string
-  criteria: string
+  entity_type: string
+  criteria: string[]
   enrichment_fields: string[]
+  seed_queries: string[]
 }
 
-type ResultRow = {
+type ProposalRow = {
+  proposal_id: string
+  name: string
   url: string
-  title: string
-  matches: boolean
-  reason: string
+  description: string
+  entity_type: string
+  status: 'pending' | 'matched' | 'rejected' | 'uncertain' | 'error'
   confidence: number
+  criteria_results: Record<string, { verdict: string; confidence: number; reasoning: string }>
   enrichments: Record<string, string | null>
 }
 
 type Phase = 'idle' | 'running' | 'done' | 'error'
+
+const MODEL_FAMILIES = [
+  { value: 'claude', label: 'Claude (Sonnet / Haiku)' },
+  { value: 'gpt', label: 'GPT (5.4 / 5.4-mini / 5.4-nano)' },
+]
 
 function normalizeColumnKey(value: string) {
   return value.trim().toLowerCase()
 }
 
 const RESERVED_COLUMN_KEYS = new Set(
-  ['#', 'title', 'url', 'match', 'confidence', 'reason'].map(normalizeColumnKey)
+  ['#', 'entity', 'url', 'status', 'confidence', 'description'].map(normalizeColumnKey)
 )
 
 function mergeEnrichmentColumns(existing: string[], incoming: string[]) {
@@ -40,10 +49,8 @@ function mergeEnrichmentColumns(existing: string[], incoming: string[]) {
   for (const raw of incoming) {
     const col = String(raw ?? '').trim()
     if (!col) continue
-
     const key = normalizeColumnKey(col)
     if (RESERVED_COLUMN_KEYS.has(key) || seen.has(key)) continue
-
     seen.add(key)
     merged.push(col)
   }
@@ -57,28 +64,38 @@ function getEnrichmentValue(
 ) {
   if (!enrichments) return undefined
   if (column in enrichments) return enrichments[column]
-
   const target = normalizeColumnKey(column)
   for (const [key, value] of Object.entries(enrichments)) {
     if (normalizeColumnKey(key) === target) return value
   }
-
   return undefined
 }
 
 // ── Tiny UI primitives ─────────────────────────────────────────────────────
 
-function Badge({ match }: { match: boolean }) {
+function StatusBadge({ status }: { status: ProposalRow['status'] }) {
+  const styles: Record<string, string> = {
+    matched: 'bg-green-50 text-green-700 ring-green-200',
+    rejected: 'bg-red-50 text-red-600 ring-red-200',
+    uncertain: 'bg-amber-50 text-amber-600 ring-amber-200',
+    pending: 'bg-gray-50 text-gray-400 ring-gray-200',
+    error: 'bg-red-50 text-red-400 ring-red-100',
+  }
+  const labels: Record<string, string> = {
+    matched: 'Matched',
+    rejected: 'Rejected',
+    uncertain: 'Uncertain',
+    pending: 'Pending',
+    error: 'Error',
+  }
   return (
     <span
       className={cn(
-        'inline-flex items-center rounded-[3px] px-[6px] py-[2px] text-[11px] font-semibold tracking-wide',
-        match
-          ? 'bg-green-50 text-green-700 ring-1 ring-inset ring-green-200'
-          : 'bg-red-50 text-red-600 ring-1 ring-inset ring-red-200'
+        'inline-flex items-center rounded-[3px] px-[6px] py-[2px] text-[11px] font-semibold tracking-wide ring-1 ring-inset',
+        styles[status] ?? styles.pending
       )}
     >
-      {match ? 'Match' : 'Skip'}
+      {labels[status] ?? status}
     </span>
   )
 }
@@ -106,16 +123,15 @@ function ConfidenceBar({ value }: { value: number }) {
 export default function App() {
   const [query, setQuery] = useState('')
   const [count, setCount] = useState(10)
+  const [modelFamily, setModelFamily] = useState('claude')
   const [phase, setPhase] = useState<Phase>('idle')
   const [statusMsg, setStatusMsg] = useState('')
   const [parsed, setParsed] = useState<ParsedEvent | null>(null)
-  const [results, setResults] = useState<ResultRow[]>([])
+  const [proposals, setProposals] = useState<ProposalRow[]>([])
   const [enrichCols, setEnrichCols] = useState<string[]>([])
   const [stats, setStats] = useState({ matched: 0, total: 0 })
 
   const wsRef = useRef<WebSocket | null>(null)
-  const queryRef = useRef(query)
-  queryRef.current = query
 
   // ── WebSocket ────────────────────────────────────────────────────────────
 
@@ -123,7 +139,6 @@ export default function App() {
     if (wsRef.current?.readyState === WebSocket.OPEN) return wsRef.current
 
     const proto = location.protocol === 'https:' ? 'wss' : 'ws'
-    // In dev, Vite proxies /ws → localhost:8000; in prod, same host serves both
     const ws = new WebSocket(`${proto}://${location.host}/ws`)
 
     ws.onmessage = (e) => {
@@ -132,26 +147,44 @@ export default function App() {
         case 'status':
           setStatusMsg(ev.message)
           break
-        case 'parsed':
-          setParsed(ev)
-          setEnrichCols((prev) => mergeEnrichmentColumns(prev, ev.enrichment_fields ?? []))
+
+        case 'parsed': {
+          const p = ev as ParsedEvent
+          setParsed(p)
+          setEnrichCols((prev) => mergeEnrichmentColumns(prev, p.enrichment_fields ?? []))
           break
-        case 'result': {
-          const row: ResultRow = ev
-          setResults((prev) => [...prev, row])
-          setStats((s) => ({
-            total: s.total + 1,
-            matched: s.matched + (row.matches ? 1 : 0),
-          }))
+        }
+
+        case 'proposal': {
+          const row = ev as ProposalRow
+          // Use a single setProposals updater to both update the list and derive stats,
+          // avoiding stale-closure issues with separate setState calls.
+          setProposals((prev) => {
+            const idx = prev.findIndex((r) => r.proposal_id === row.proposal_id)
+            if (idx >= 0) {
+              // Update existing row in place (e.g. enrichment added after verification)
+              const updated = [...prev]
+              updated[idx] = row
+              return updated
+            }
+            // New proposal — also update stats
+            setStats((s) => ({
+              total: s.total + 1,
+              matched: s.matched + (row.status === 'matched' ? 1 : 0),
+            }))
+            return [...prev, row]
+          })
           setEnrichCols((prev) =>
             mergeEnrichmentColumns(prev, Object.keys(row.enrichments ?? {}))
           )
           break
         }
+
         case 'done':
           setPhase('done')
           setStatusMsg(`Done — ${ev.matched} matched out of ${ev.total}`)
           break
+
         case 'error':
           setPhase('error')
           setStatusMsg(`Error: ${ev.message}`)
@@ -165,7 +198,6 @@ export default function App() {
     }
 
     ws.onclose = () => {
-      // If the socket closes while we're still running, the user stopped it
       setPhase((prev) => {
         if (prev === 'running') {
           setStatusMsg('Stopped.')
@@ -189,16 +221,21 @@ export default function App() {
   const run = useCallback(() => {
     if (!query.trim() || phase === 'running') return
 
-    // Reset state
     setPhase('running')
     setStatusMsg('Connecting…')
     setParsed(null)
-    setResults([])
+    setProposals([])
     setEnrichCols([])
     setStats({ matched: 0, total: 0 })
 
     const send = (ws: WebSocket) => {
-      ws.send(JSON.stringify({ query: query.trim(), count }))
+      ws.send(
+        JSON.stringify({
+          query: query.trim(),
+          count,
+          model_family: modelFamily,
+        })
+      )
     }
 
     const ws = connect()
@@ -207,7 +244,7 @@ export default function App() {
     } else {
       ws.addEventListener('open', () => send(ws), { once: true })
     }
-  }, [query, count, phase, connect])
+  }, [query, count, modelFamily, phase, connect])
 
   const stop = useCallback(() => {
     wsRef.current?.close()
@@ -273,6 +310,28 @@ export default function App() {
             />
           </div>
 
+          {/* Model family */}
+          <div className="flex items-center gap-1.5 flex-shrink-0">
+            <span className="text-[11px] text-gray-400 font-medium">Model</span>
+            <select
+              value={modelFamily}
+              onChange={(e) => setModelFamily(e.target.value)}
+              disabled={isRunning}
+              className={cn(
+                'rounded-md border border-gray-200 bg-gray-50 px-2 py-[7px]',
+                'text-[13px] text-gray-800',
+                'focus:outline-none focus:ring-1 focus:ring-gray-300',
+                'disabled:opacity-40 disabled:cursor-not-allowed'
+              )}
+            >
+              {MODEL_FAMILIES.map((f) => (
+                <option key={f.value} value={f.value}>
+                  {f.label}
+                </option>
+              ))}
+            </select>
+          </div>
+
           {/* Run / Stop button */}
           {isRunning ? (
             <button
@@ -316,13 +375,28 @@ export default function App() {
         </div>
       </header>
 
-      {/* ── Criteria strip ───────────────────────────────────────────────── */}
+      {/* ── Parsed strip ─────────────────────────────────────────────────── */}
       {parsed && (
         <div className="border-b border-gray-100 bg-gray-50/60 px-4 py-2">
           <div className="max-w-[1400px] mx-auto flex items-start gap-4 flex-wrap text-[12px]">
-            <CriteriaChip label="Search" value={parsed.search_query} />
-            <ChevronRight className="size-3.5 text-gray-300 mt-[3px] flex-shrink-0" />
-            <CriteriaChip label="Criteria" value={parsed.criteria} />
+            <CriteriaChip label="Entity" value={parsed.entity_type} />
+            {parsed.criteria.length > 0 && (
+              <>
+                <ChevronRight className="size-3.5 text-gray-300 mt-[3px] flex-shrink-0" />
+                <div className="flex flex-col gap-0.5">
+                  <span className="text-[10px] font-semibold uppercase tracking-wider text-gray-400">
+                    Criteria
+                  </span>
+                  <ul className="list-disc list-inside space-y-0.5">
+                    {parsed.criteria.map((c, i) => (
+                      <li key={i} className="text-gray-600 leading-snug text-[12px]">
+                        {c}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              </>
+            )}
             {parsed.enrichment_fields.length > 0 && (
               <>
                 <ChevronRight className="size-3.5 text-gray-300 mt-[3px] flex-shrink-0" />
@@ -338,21 +412,21 @@ export default function App() {
 
       {/* ── Body ─────────────────────────────────────────────────────────── */}
       <main className="flex-1 overflow-auto">
-        {results.length === 0 && phase === 'idle' && (
+        {proposals.length === 0 && phase === 'idle' && (
           <div className="flex flex-col items-center justify-center h-64 text-gray-300 select-none">
             <span className="text-[13px]">Enter a query above and press Search.</span>
           </div>
         )}
 
-        {results.length === 0 && phase === 'running' && (
+        {proposals.length === 0 && phase === 'running' && (
           <div className="flex items-center justify-center h-64">
             <Loader2 className="size-5 animate-spin text-gray-300" />
           </div>
         )}
 
-        {results.length > 0 && (
-          <ResultsTable
-            results={results}
+        {proposals.length > 0 && (
+          <ProposalsTable
+            proposals={proposals}
             enrichCols={enrichCols}
             stats={stats}
             phase={phase}
@@ -376,44 +450,41 @@ function CriteriaChip({ label, value }: { label: string; value: string }) {
   )
 }
 
-// ── Results table ──────────────────────────────────────────────────────────
+// ── Proposals table ────────────────────────────────────────────────────────
 
-function ResultsTable({
-  results,
+function ProposalsTable({
+  proposals,
   enrichCols,
   stats,
   phase,
 }: {
-  results: ResultRow[]
+  proposals: ProposalRow[]
   enrichCols: string[]
   stats: { matched: number; total: number }
   phase: Phase
 }) {
-  const fixedCols = ['#', 'Title', 'URL', 'Match', 'Confidence', 'Reason'] as const
+  const fixedColCount = 5 // #, Entity, URL, Status, Confidence
+  const totalCols = fixedColCount + enrichCols.length
 
   return (
     <div className="overflow-auto">
       <table className="w-full text-[13px] border-collapse min-w-[800px]">
         <thead className="sticky top-0 z-10">
           <tr className="bg-gray-50 border-b border-gray-200">
-            {/* Row number */}
             <th className="px-3 py-2 text-left text-[11px] font-semibold text-gray-400 uppercase tracking-wider w-10 border-r border-gray-100">
               #
             </th>
             <th className="px-3 py-2 text-left text-[11px] font-semibold text-gray-400 uppercase tracking-wider min-w-[180px] max-w-[240px]">
-              Title
+              Entity
             </th>
             <th className="px-3 py-2 text-left text-[11px] font-semibold text-gray-400 uppercase tracking-wider min-w-[140px] max-w-[200px]">
               URL
             </th>
-            <th className="px-3 py-2 text-left text-[11px] font-semibold text-gray-400 uppercase tracking-wider w-20">
-              Match
+            <th className="px-3 py-2 text-left text-[11px] font-semibold text-gray-400 uppercase tracking-wider w-24">
+              Status
             </th>
             <th className="px-3 py-2 text-left text-[11px] font-semibold text-gray-400 uppercase tracking-wider w-28">
               Confidence
-            </th>
-            <th className="px-3 py-2 text-left text-[11px] font-semibold text-gray-400 uppercase tracking-wider min-w-[220px]">
-              Reason
             </th>
             {enrichCols.map((col) => (
               <th
@@ -426,10 +497,7 @@ function ResultsTable({
           </tr>
           {/* Stats sub-row */}
           <tr className="bg-white border-b border-gray-100">
-            <td
-              colSpan={fixedCols.length + enrichCols.length}
-              className="px-3 py-1"
-            >
+            <td colSpan={totalCols} className="px-3 py-1">
               <span className="text-[11px] text-gray-400">
                 <span className="font-semibold text-green-600">{stats.matched}</span> matched /{' '}
                 <span className="font-semibold text-gray-600">{stats.total}</span> analyzed
@@ -446,8 +514,13 @@ function ResultsTable({
           </tr>
         </thead>
         <tbody>
-          {results.map((row, i) => (
-            <ResultRowComp key={row.url + i} row={row} index={i} enrichCols={enrichCols} />
+          {proposals.map((row, i) => (
+            <ProposalRowComp
+              key={row.proposal_id}
+              row={row}
+              index={i}
+              enrichCols={enrichCols}
+            />
           ))}
         </tbody>
       </table>
@@ -455,30 +528,38 @@ function ResultsTable({
   )
 }
 
-// ── Result row ─────────────────────────────────────────────────────────────
+// ── Proposal row ───────────────────────────────────────────────────────────
 
-function ResultRowComp({
+function ProposalRowComp({
   row,
   index,
   enrichCols,
 }: {
-  row: ResultRow
+  row: ProposalRow
   index: number
   enrichCols: string[]
 }) {
   const hostname = (() => {
-    try { return new URL(row.url).hostname.replace(/^www\./, '') }
-    catch { return row.url }
+    try {
+      return new URL(row.url).hostname.replace(/^www\./, '')
+    } catch {
+      return row.url
+    }
   })()
+
+  const isMatched = row.status === 'matched'
+  const isPending = row.status === 'pending'
 
   return (
     <tr
       className={cn(
         'border-b border-gray-100 transition-colors group',
         'animate-[fadeIn_0.2s_ease_both]',
-        row.matches
+        isMatched
           ? 'bg-white hover:bg-green-50/40'
-          : 'bg-white opacity-55 hover:opacity-80 hover:bg-gray-50/50'
+          : isPending
+            ? 'bg-white opacity-70'
+            : 'bg-white opacity-55 hover:opacity-80 hover:bg-gray-50/50'
       )}
     >
       {/* Row # */}
@@ -486,39 +567,45 @@ function ResultRowComp({
         {index + 1}
       </td>
 
-      {/* Title */}
+      {/* Entity name + description */}
       <td className="px-3 py-2.5 align-top max-w-[240px]">
-        <span className="line-clamp-2 font-medium text-gray-800 leading-snug">
-          {row.title}
-        </span>
+        <span className="font-medium text-gray-800 leading-snug block">{row.name}</span>
+        {row.description && (
+          <span className="text-[11px] text-gray-400 leading-snug line-clamp-2 mt-0.5 block">
+            {row.description}
+          </span>
+        )}
       </td>
 
       {/* URL */}
       <td className="px-3 py-2.5 align-top max-w-[200px]">
-        <a
-          href={row.url}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="inline-flex items-center gap-1 text-gray-400 hover:text-blue-600 transition-colors group/link"
-        >
-          <span className="truncate block max-w-[150px] text-[12px]">{hostname}</span>
-          <ExternalLink className="size-3 flex-shrink-0 opacity-0 group-hover/link:opacity-100 transition-opacity" />
-        </a>
+        {row.url ? (
+          <a
+            href={row.url}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1 text-gray-400 hover:text-blue-600 transition-colors group/link"
+          >
+            <span className="truncate block max-w-[150px] text-[12px]">{hostname}</span>
+            <ExternalLink className="size-3 flex-shrink-0 opacity-0 group-hover/link:opacity-100 transition-opacity" />
+          </a>
+        ) : (
+          <span className="text-gray-200">—</span>
+        )}
       </td>
 
-      {/* Match badge */}
+      {/* Status badge */}
       <td className="px-3 py-2.5 align-top">
-        <Badge match={row.matches} />
+        <StatusBadge status={row.status} />
       </td>
 
       {/* Confidence */}
       <td className="px-3 py-2.5 align-top">
-        <ConfidenceBar value={row.confidence} />
-      </td>
-
-      {/* Reason */}
-      <td className="px-3 py-2.5 align-top text-gray-500 leading-snug max-w-[300px]">
-        <span className="line-clamp-2">{row.reason}</span>
+        {row.status !== 'pending' ? (
+          <ConfidenceBar value={row.confidence} />
+        ) : (
+          <Loader2 className="size-3 animate-spin text-gray-300" />
+        )}
       </td>
 
       {/* Enrichment columns */}

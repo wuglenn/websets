@@ -1,5 +1,7 @@
 """Shared configuration for the Websets backend pipeline."""
 
+from __future__ import annotations
+
 import logging
 import os
 
@@ -7,11 +9,33 @@ from dotenv import load_dotenv
 
 load_dotenv(override=True)
 
-PRIMARY_MODEL = "anthropic/claude-sonnet-4-6"
-SUB_MODEL = "anthropic/claude-haiku-4-5-20251001"
+# ── Model families ─────────────────────────────────────────────────────────────
+
+MODEL_FAMILIES: dict[str, dict[str, str]] = {
+    "claude": {
+        "primary": "anthropic/claude-sonnet-4-6",
+        "sub": "anthropic/claude-haiku-4-5-20251001",
+        "helper": "anthropic/claude-haiku-4-5-20251001",
+    },
+    "gpt": {
+        "primary": "openai/gpt-5.4",
+        "sub": "openai/gpt-5.4-mini",
+        "helper": "openai/gpt-5.4-nano",
+    },
+}
+
+DEFAULT_MODEL_FAMILY = "claude"
+
+# ── Pipeline constants ─────────────────────────────────────────────────────────
+
 DEFAULT_RESULT_COUNT = 10
 MAX_RESULT_COUNT = 50
-RLM_CONCURRENCY = 4
+VERIFIER_CONCURRENCY = 3
+ENRICHER_CONCURRENCY = 3
+MAX_PROPOSAL_ROUNDS = 8
+MAX_PARALLEL_SEARCHES = 6   # cap for parallel search queries per batch
+
+# ── Logging ───────────────────────────────────────────────────────────────────
 
 logging.basicConfig(
     level=logging.INFO,
@@ -21,7 +45,13 @@ logging.basicConfig(
 log = logging.getLogger("websets")
 
 
+# ── Helpers ───────────────────────────────────────────────────────────────────
+
 def require_env(name: str) -> str:
     """Read a required environment variable with a clear failure path."""
-
     return os.environ[name]
+
+
+def get_env(name: str, default: str = "") -> str:
+    """Read an optional environment variable."""
+    return os.environ.get(name, default)
