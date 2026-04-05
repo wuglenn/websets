@@ -7,7 +7,7 @@ Architecture:
   3. _verifier_pool      — N concurrent workers: verify_agent (ReAct) per proposal.
   4. _enricher_pool      — N concurrent workers: enrich_agent (ReAct) per matched entity.
 
-All three loops run concurrently under asyncio.TaskGroup.
+All three loops run concurrently under asyncio.gather.
 """
 
 from __future__ import annotations
@@ -375,10 +375,10 @@ async def _verifier_pool(
         if pending_workers == 0:
             await verified_queue.put(_DONE)
 
-    async with asyncio.TaskGroup() as tg:
-        tg.create_task(_dispatcher())
-        for i in range(concurrency):
-            tg.create_task(_worker(i))
+    results = await asyncio.gather(_dispatcher(), *[_worker(i) for i in range(concurrency)], return_exceptions=True)
+    for r in results:
+        if isinstance(r, Exception):
+            raise r
 
     log.info("[verifier] Pool done")
 
@@ -482,10 +482,10 @@ async def _enricher_pool(
                 break
             await _enrich_one(loop, modules, item, enrichment_fields, event_queue)
 
-    async with asyncio.TaskGroup() as tg:
-        tg.create_task(_dispatcher())
-        for i in range(concurrency):
-            tg.create_task(_worker(i))
+    results = await asyncio.gather(_dispatcher(), *[_worker(i) for i in range(concurrency)], return_exceptions=True)
+    for r in results:
+        if isinstance(r, Exception):
+            raise r
 
     log.info("[enricher] Pool done")
 
