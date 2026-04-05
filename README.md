@@ -1,125 +1,217 @@
 # Websets
 
-A better version of [Exa's Websets](https://exa.ai/docs/websets/api-guide) — natural language → curated web entity sets, streamed in real time.
+An experiment in making a dupe of Exa Websets.
 
-Given a query like _"Y Combinator AI startups that raised Series A in 2024"_, the pipeline searches the live web, verifies each result actually matches your criteria, and extracts structured enrichment data. Results stream to the browser as they finish.
+This repo is not the Exa product, and it is not trying to present itself as one. It is a small research prototype that explores the same core interaction:
 
-The key differentiator from Exa's product is the use of **DSPy RLMs (Recursive Language Models)** for verification and enrichment. Instead of stuffing entire web pages into a prompt — which degrades model quality at scale ("context rot") — RLMs store page content as a variable in a sandboxed Python REPL and let the model write code to navigate it recursively, spawning cheaper sub-LM calls as needed.
+- type a natural-language query
+- turn it into entity criteria + enrichment fields
+- search the web for candidate entities
+- verify which candidates actually match
+- stream the results into a spreadsheet-style UI
 
-## Stack
+![Websets demo](images/demo.png)
+
+Example query:
+
+> YC AI startups that raised Series A in 2024
+
+The app will try to:
+
+- infer what counts as the target entity set
+- generate search queries
+- discover candidate companies from Exa + Brave
+- verify each candidate against the criteria
+- extract enrichment fields like founder, funding, location, and so on
+- stream rows and updates into the browser as work completes
+
+## Framing
+
+The point of this project is experimentation, not product parity.
+
+It is best understood as:
+
+- a rough clone / dupe of the Exa Websets idea
+- a playground for DSPy-based verification and enrichment
+- a simple end-to-end app for testing search + extraction workflows
+
+It is not:
+
+- an official Exa integration beyond using Exa's APIs
+- a polished production system
+- a faithful reimplementation of Exa's internal architecture
+
+## What is interesting here
+
+The main experiment is using DSPy modules to do more than simple retrieval + one-shot extraction.
+
+The pipeline separates the job into stages:
+
+1. Parse the user query into entity type, criteria, enrichment fields, and seed searches.
+2. Search the web to find candidate entities.
+3. Verify each candidate against the requested criteria.
+4. Enrich matched entities with structured fields.
+5. Stream results live to the frontend.
+
+This gives the app a shape that feels similar to Exa Websets, while keeping the internals easy to inspect and modify.
+
+## Current stack
 
 | Layer | Technology |
 |---|---|
-| Pipeline | Python, [DSPy](https://dspy.ai) (`ChainOfThought` + `RLM`) |
-| Search | [Exa](https://exa.ai) `search_and_contents` + [Brave Search API](https://brave.com/search/api/) |
-| Primary LM | `claude-sonnet-4-6` (strong coding ability, best for RLM) |
-| Sub-LM | `claude-haiku-4-5` (recursive sub-calls — faster, cheaper) |
-| Backend | FastAPI + uvicorn, WebSocket streaming |
-| Frontend | React + Vite + Tailwind CSS, Geist font |
-| Runtime | Python via `uv`, JS via `bun` |
+| Backend | FastAPI, uvicorn, WebSocket streaming |
+| Pipeline | Python, DSPy |
+| Search | Exa API, Brave Search API |
+| Default model family | OpenAI GPT |
+| Current default model | `openai/gpt-5.4-nano` |
+| Frontend | React, Vite, Tailwind CSS |
+| Package managers | `uv` for Python, `bun` for frontend |
 
 ## How it works
 
-```
+```text
 User query
-  │
-  ▼
-DSPy ChainOfThought          Parse into: search_query, criteria, enrichment_fields
-  │
-  ▼
-Exa search_and_contents      Semantic search → up to 50 results with full page text
-  │
-  ▼
-DSPy RLM × N (parallel)      For each result:
-  │  ├─ verify: does this page actually match the criteria?
-  │  ├─ enrich: extract requested fields (founder, funding, location, …)
-  │  └─ sub-LM handles recursive context navigation without context rot
-  │
-  ▼
-WebSocket stream              Results pushed to browser as each RLM call completes
-  │
-  ▼
-React spreadsheet UI          Rows appear live; enrichment fields become dynamic columns
+  ->
+Parse query into:
+  entity_type, criteria, enrichment_fields, seed_queries
+  ->
+Search Exa + Brave
+  ->
+Extract candidate entities
+  ->
+Deduplicate
+  ->
+Verify each candidate against the criteria
+  ->
+Enrich matched entities
+  ->
+Stream proposal updates over WebSocket
+  ->
+Render spreadsheet UI in the browser
 ```
 
 ## UI
 
-After a search completes, results appear as a live-updating spreadsheet. Each row is one candidate entity discovered by Exa + Brave. Columns to the right show per-criterion verdicts and enrichment values extracted by the RLM pipeline.
+The frontend is intentionally simple:
 
-```
-┌────┬──────────────────────────────────────┬──────────────────────┬────────────────────┬──────────────────┬────────────────┐
-│  # │ Result                               │ AI/ML company        │ YC-backed          │ Founder          │ Total Raised   │
-├────┼──────────────────────────────────────┼──────────────────────┼────────────────────┼──────────────────┼────────────────┤
-│  1 │ Cohere                               │ ✅ Match  ████░ 82%  │ ✅ Match  ███░ 76% │ Aidan Gomez      │ $445M          │
-│    │ 3 evidence · cohere.com ↗            │                      │                    │                  │                │
-│    │ Enterprise LLM platform for…         │                      │                    │                  │                │
-├────┼──────────────────────────────────────┼──────────────────────┼────────────────────┼──────────────────┼────────────────┤
-│  2 │ Perplexity AI                        │ ✅ Match  █████ 91%  │ ⚪ Skip   ██░░ 45% │ Aravind Srinivas │ $165M          │
-│    │ 5 evidence · perplexity.ai ↗         │                      │                    │                  │                │
-│    │ Search engine backed by investors…   │                      │                    │                  │                │
-├────┼──────────────────────────────────────┼──────────────────────┼────────────────────┼──────────────────┼────────────────┤
-│  3 │ Cognition                            │ ✅ Match  ████░ 88%  │ ✅ Match  ████ 84% │ Scott Wu         │ $175M          │
-│    │ 2 evidence · cognition.ai ↗          │                      │                    │                  │                │
-│    │ AI coding agent (Devin) for…         │                      │                    │                  │                │
-├────┼──────────────────────────────────────┼──────────────────────┼────────────────────┼──────────────────┼────────────────┤
-│  4 │ Harvey                               │ ⏳ Checking…         │ ⏳ Checking…       │ —                │ —              │
-│    │ 1 evidence · harvey.ai ↗             │                      │                    │                  │                │
-│    │ Legal AI platform used by Am…        │                      │                    │                  │                │
-└────┴──────────────────────────────────────┴──────────────────────┴────────────────────┴──────────────────┴────────────────┘
-```
+- left side: live results table
+- right side: query, editable criteria, editable enrichment fields, count control, run/stop controls, and cost tracking
 
-**Column layout:**
-- **Result** (leftmost) — entity name, domain link, evidence count, and summary drawn from real Exa/Brave search hits
-- **Criteria columns** — one column per match criterion; each cell shows a Match/Skip badge with a confidence bar
-- **Enrichment columns** — one column per requested field; values extracted from live web evidence
+Each row represents one candidate entity. Criteria and enrichment fields become dynamic columns. Clicking a cell opens the detailed evidence view.
 
-> **Note on "Discovery Searches":** The chips shown in the header panel are the *input* search queries sent to Exa and Brave — not the results. The actual results (web pages, snippets, titles) are fetched in the background and surfaced as evidence inside each row.
+## Cost tracking
 
-## Running
+The app tracks:
 
-**Dev** (hot reload on both ends):
+- current run cost
+- all-time cost
+- cost breakdown by source
+
+Today that includes:
+
+- OpenAI model usage
+- Exa search requests
+- Exa content fetches
+- Brave search requests
+
+The all-time ledger is stored locally in `pipeline/usage_totals.json` and ignored by git.
+
+## Running locally
+
+### Development
+
+Backend:
+
 ```bash
-# Terminal 1 — backend
 uvicorn main:app --reload --port 8000
-
-# Terminal 2 — frontend (proxies /ws → :8000)
-cd frontend && bun run dev
-# open http://localhost:5173
 ```
 
-**Production** (FastAPI serves everything):
+Frontend:
+
 ```bash
-cd frontend && bun run build   # outputs to ../static/
+cd frontend
+bun run dev
+```
+
+Then open:
+
+```text
+http://localhost:5173
+```
+
+### Production-style local run
+
+Build the frontend:
+
+```bash
+cd frontend
+bun run build
+```
+
+Then serve everything from FastAPI:
+
+```bash
 uvicorn main:app --port 8000
-# open http://localhost:8000
+```
+
+Open:
+
+```text
+http://localhost:8000
 ```
 
 ## Environment
 
+Create a `.env` file with:
+
 ```env
-ANTHROPIC_API_KEY=...
 EXA_API_KEY=...
-BRAVE_API_KEY=...    # optional; enables Brave Search alongside Exa
-OPENAI_API_KEY=...   # optional; enables GPT model family
+OPENAI_API_KEY=...
+BRAVE_API_KEY=...
+
+# optional if you want to use the alternate model family from the backend
+ANTHROPIC_API_KEY=...
 ```
 
-## Project structure
+Notes:
 
-```
+- `EXA_API_KEY` is required
+- `OPENAI_API_KEY` is required for the current default setup
+- `BRAVE_API_KEY` is optional but improves discovery breadth
+- `ANTHROPIC_API_KEY` is only needed if you intentionally switch the backend model family
+
+## Repo layout
+
+```text
 websets/
-├── pipeline/
-│   ├── orchestrator.py          # Async parse → search → analyze streaming flow
-│   ├── runtime.py               # Shared Exa + Brave + DSPy clients/modules
-│   ├── signatures.py            # DSPy ParseQuery / AnalyzeResult signatures
-│   ├── models.py                # Normalized pipeline data containers
-│   ├── utils.py                 # Output normalization helpers
-│   └── settings.py              # Env loading, logging, shared constants
-├── main.py                      # FastAPI server + WebSocket /ws endpoint
 ├── frontend/
 │   ├── src/
-│   │   └── App.tsx              # Spreadsheet UI, WebSocket client, streaming state
-│   └── package.json             # JS deps (bun)
-├── static/                      # Vite build output (served by FastAPI in production)
-├── pyproject.toml               # Python deps (uv)
-└── .env                         # API keys (gitignored)
+│   │   ├── components/
+│   │   ├── lib/
+│   │   └── App.tsx
+│   └── package.json
+├── pipeline/
+│   ├── costs.py
+│   ├── models.py
+│   ├── orchestrator.py
+│   ├── runtime.py
+│   ├── settings.py
+│   ├── signatures.py
+│   └── utils.py
+├── main.py
+├── pyproject.toml
+└── README.md
 ```
+
+## Caveats
+
+- Search and extraction quality are highly dependent on the underlying model and search results.
+- This is a prototype. Expect rough edges.
+- The implementation is intentionally small and inspectable, not deeply optimized.
+- "Dupe" here means copying the workflow shape, not reproducing Exa's actual internals.
+
+## Summary
+
+If you want the shortest description of this repo:
+
+> It is an experiment in building a rough Exa Websets dupe with FastAPI, React, DSPy, Exa, and Brave.
