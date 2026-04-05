@@ -28,6 +28,13 @@ env/
 .coverage
 htmlcov/
 
+# Frontend — dependencies, build output, TS cache
+frontend/node_modules/
+frontend/.bun/
+frontend/*.tsbuildinfo
+static/assets/
+static/index.html
+
 # Editors
 .vscode/
 .idea/
