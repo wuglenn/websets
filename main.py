@@ -3,6 +3,27 @@ FastAPI server — serves the web UI and exposes a WebSocket streaming endpoint.
 
 Run with:
     uvicorn main:app --reload --port 8000
+
+WebSocket message protocol:
+  Client → Server:
+    {
+      "query": str,
+      "count": int,                         // optional, default 10
+      "model_family": str,                  // optional, "claude" | "gpt"
+      "criteria": list[str],                // optional override
+      "enrichment_fields": list[str]        // optional override
+    }
+
+  Server → Client (streaming events):
+    {"type": "status",   "message": str}
+    {"type": "parsed",   "entity_type": str, "criteria": list[str],
+                         "enrichment_fields": list[str], "seed_queries": list[str]}
+    {"type": "proposal", "proposal_id": str, "name": str, "url": str,
+                         "description": str, "entity_type": str,
+                         "status": str, "confidence": float,
+                         "criteria_results": dict, "enrichments": dict}
+    {"type": "done",     "total": int, "matched": int}
+    {"type": "error",    "message": str}
 """
 from pathlib import Path
 
@@ -11,7 +32,7 @@ from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
 from pipeline import run_webset
-from pipeline.settings import DEFAULT_RESULT_COUNT, MAX_RESULT_COUNT
+from pipeline.settings import DEFAULT_RESULT_COUNT, DEFAULT_MODEL_FAMILY, MAX_RESULT_COUNT
 
 app = FastAPI(title="Websets")
 
@@ -36,24 +57,37 @@ async def ws_endpoint(websocket: WebSocket):
             data = await websocket.receive_json()
 
             query = str(data.get("query", "")).strip()
-            try:
-                count = max(
-                    1,
-                    min(
-                        MAX_RESULT_COUNT,
-                        int(data.get("count", DEFAULT_RESULT_COUNT)),
-                    ),
-                )
-            except (TypeError, ValueError):
-                count = DEFAULT_RESULT_COUNT
-
             if not query:
                 await websocket.send_json(
                     {"type": "error", "message": "Query cannot be empty."}
                 )
                 continue
 
-            async for event in run_webset(query, count):
+            try:
+                count = max(1, min(MAX_RESULT_COUNT, int(data.get("count", DEFAULT_RESULT_COUNT))))
+            except (TypeError, ValueError):
+                count = DEFAULT_RESULT_COUNT
+
+            model_family = str(data.get("model_family", DEFAULT_MODEL_FAMILY)).strip() or DEFAULT_MODEL_FAMILY
+
+            # Optional user overrides for criteria / enrichment fields
+            raw_criteria = data.get("criteria")
+            criteria_override: list[str] | None = None
+            if isinstance(raw_criteria, list) and raw_criteria:
+                criteria_override = [str(c) for c in raw_criteria if str(c).strip()]
+
+            raw_fields = data.get("enrichment_fields")
+            enrichment_override: list[str] | None = None
+            if isinstance(raw_fields, list) and raw_fields:
+                enrichment_override = [str(f) for f in raw_fields if str(f).strip()]
+
+            async for event in run_webset(
+                query=query,
+                count=count,
+                model_family=model_family,
+                criteria_override=criteria_override,
+                enrichment_override=enrichment_override,
+            ):
                 await websocket.send_json(event)
 
     except WebSocketDisconnect:
