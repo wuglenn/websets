@@ -112,40 +112,39 @@ async def run_webset(
 
     # ── 3. Run 3 loops concurrently ────────────────────────────────────────────
     async def _run_all() -> None:
-        async with asyncio.TaskGroup() as tg:
-            tg.create_task(
-                _proposal_loop(
-                    loop=loop,
-                    modules=modules,
-                    entity_type=entity_type,
-                    criteria=criteria,
-                    seed_queries=seed_queries,
-                    count=count,
-                    proposal_queue=proposal_queue,
-                    event_queue=event_queue,
-                )
-            )
-            tg.create_task(
-                _verifier_pool(
-                    loop=loop,
-                    modules=modules,
-                    proposal_queue=proposal_queue,
-                    verified_queue=verified_queue,
-                    criteria=criteria,
-                    event_queue=event_queue,
-                    concurrency=VERIFIER_CONCURRENCY,
-                )
-            )
-            tg.create_task(
-                _enricher_pool(
-                    loop=loop,
-                    modules=modules,
-                    verified_queue=verified_queue,
-                    enrichment_fields=enrichment_fields,
-                    event_queue=event_queue,
-                    concurrency=ENRICHER_CONCURRENCY,
-                )
-            )
+        tasks = [
+            asyncio.create_task(_proposal_loop(
+                loop=loop,
+                modules=modules,
+                entity_type=entity_type,
+                criteria=criteria,
+                seed_queries=seed_queries,
+                count=count,
+                proposal_queue=proposal_queue,
+                event_queue=event_queue,
+            )),
+            asyncio.create_task(_verifier_pool(
+                loop=loop,
+                modules=modules,
+                proposal_queue=proposal_queue,
+                verified_queue=verified_queue,
+                criteria=criteria,
+                event_queue=event_queue,
+                concurrency=VERIFIER_CONCURRENCY,
+            )),
+            asyncio.create_task(_enricher_pool(
+                loop=loop,
+                modules=modules,
+                verified_queue=verified_queue,
+                enrichment_fields=enrichment_fields,
+                event_queue=event_queue,
+                concurrency=ENRICHER_CONCURRENCY,
+            )),
+        ]
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        for r in results:
+            if isinstance(r, Exception):
+                raise r
 
     all_task = asyncio.create_task(_run_all())
 

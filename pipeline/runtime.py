@@ -59,7 +59,8 @@ def _get_api_key(model: str) -> str:
 def configure_lms(family: str = DEFAULT_MODEL_FAMILY) -> tuple[dspy.LM, dspy.LM, dspy.LM]:
     """Return (primary_lm, sub_lm, helper_lm) for the given model family.
 
-    Reconfigures dspy global LM when the family changes.
+    Never calls dspy.configure() — all modules have their LMs set explicitly
+    via set_lm() so this is safe to call from async tasks.
     """
     global _current_family, _primary_lm, _sub_lm, _helper_lm
 
@@ -79,17 +80,17 @@ def configure_lms(family: str = DEFAULT_MODEL_FAMILY) -> tuple[dspy.LM, dspy.LM,
     _sub_lm = dspy.LM(sub_model, api_key=_get_api_key(sub_model))
     _helper_lm = dspy.LM(helper_model, api_key=_get_api_key(helper_model))
 
-    dspy.configure(lm=_primary_lm)
     _current_family = family
     log.info(
-        "DSPy configured - family=%s primary=%s sub=%s helper=%s",
+        "DSPy LMs initialised - family=%s primary=%s sub=%s helper=%s",
         family, primary_model, sub_model, helper_model,
     )
     return _primary_lm, _sub_lm, _helper_lm
 
 
-# Initialise with defaults at import time so the module is usable immediately.
-configure_lms(DEFAULT_MODEL_FAMILY)
+# Initialise LM objects at import time (sync context — safe to configure here).
+_primary_lm, _sub_lm, _helper_lm = configure_lms(DEFAULT_MODEL_FAMILY)
+dspy.configure(lm=_primary_lm)
 
 # ── Async search implementations ──────────────────────────────────────────────
 # Defined before _build_modules so the sync wrappers are available as tool refs.
@@ -222,12 +223,17 @@ def get_page_contents(urls: list[str]) -> str:
 
 # ── DSPy module factories (rebuilt per request when family changes) ────────────
 
-def _build_modules(sub_lm: dspy.LM, helper_lm: dspy.LM) -> dict[str, Any]:
-    """Build all DSPy modules wired to the correct LMs."""
+def _build_modules(primary_lm: dspy.LM, sub_lm: dspy.LM, helper_lm: dspy.LM) -> dict[str, Any]:
+    """Build all DSPy modules wired to the correct LMs via set_lm()."""
 
     _parse_query = dspy.ChainOfThought(ParseQuery)
+    _parse_query.set_lm(primary_lm)
+
     _generate_queries = dspy.ChainOfThought(GenerateSearchQueries)
+    _generate_queries.set_lm(helper_lm)
+
     _extract_entities = dspy.ChainOfThought(ExtractEntities)
+    _extract_entities.set_lm(helper_lm)
 
     _verify_criterion = dspy.RLM(VerifyCriterion, sub_lm=sub_lm, max_iterations=6, max_llm_calls=12)
 
@@ -287,6 +293,7 @@ def _build_modules(sub_lm: dspy.LM, helper_lm: dspy.LM) -> dict[str, Any]:
         ],
         max_iters=8,
     )
+    _verify_agent.set_lm(primary_lm)
 
     _enrich_agent = dspy.ReAct(
         EnrichProposal,
@@ -298,6 +305,7 @@ def _build_modules(sub_lm: dspy.LM, helper_lm: dspy.LM) -> dict[str, Any]:
         ],
         max_iters=8,
     )
+    _enrich_agent.set_lm(primary_lm)
 
     return {
         "parse_query": _parse_query,
@@ -313,7 +321,7 @@ def _build_modules(sub_lm: dspy.LM, helper_lm: dspy.LM) -> dict[str, Any]:
 
 
 # Build initial modules with default family LMs.
-_modules = _build_modules(_sub_lm, _helper_lm)  # type: ignore[arg-type]
+_modules = _build_modules(_primary_lm, _sub_lm, _helper_lm)  # type: ignore[arg-type]
 _modules_family: str = DEFAULT_MODEL_FAMILY
 
 
@@ -323,6 +331,6 @@ def get_modules(family: str = DEFAULT_MODEL_FAMILY) -> dict[str, Any]:
     primary_lm, sub_lm, helper_lm = configure_lms(family)
     # Rebuild whenever family switches (cheap since it's just Python objects).
     if family != _modules_family or _modules is None:
-        _modules = _build_modules(sub_lm, helper_lm)
+        _modules = _build_modules(primary_lm, sub_lm, helper_lm)
         _modules_family = family
     return _modules
