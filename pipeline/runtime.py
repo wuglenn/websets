@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import date
 from typing import Any
 
 import aiohttp
@@ -59,6 +60,7 @@ def _get_api_key(model: str) -> str:
 def configure_lms(family: str = DEFAULT_MODEL_FAMILY) -> tuple[dspy.LM, dspy.LM, dspy.LM]:
     """Return (primary_lm, sub_lm, helper_lm) for the given model family.
 
+    Always rebuilds LM objects so the system prompt carries today's date.
     Never calls dspy.configure() — all modules have their LMs set explicitly
     via set_lm() so this is safe to call from async tasks.
     """
@@ -68,22 +70,22 @@ def configure_lms(family: str = DEFAULT_MODEL_FAMILY) -> tuple[dspy.LM, dspy.LM,
         log.warning("Unknown model family %r, falling back to 'claude'", family)
         family = DEFAULT_MODEL_FAMILY
 
-    if family == _current_family and _primary_lm is not None:
-        return _primary_lm, _sub_lm, _helper_lm  # type: ignore[return-value]
-
     cfg = MODEL_FAMILIES[family]
     primary_model = cfg["primary"]
     sub_model = cfg["sub"]
     helper_model = cfg["helper"]
 
-    _primary_lm = dspy.LM(primary_model, api_key=_get_api_key(primary_model))
-    _sub_lm = dspy.LM(sub_model, api_key=_get_api_key(sub_model))
-    _helper_lm = dspy.LM(helper_model, api_key=_get_api_key(helper_model))
+    today = date.today().strftime("%B %d, %Y")
+    system = f"Today's date is {today}."
+
+    _primary_lm = dspy.LM(primary_model, api_key=_get_api_key(primary_model), system=system)
+    _sub_lm = dspy.LM(sub_model, api_key=_get_api_key(sub_model), system=system)
+    _helper_lm = dspy.LM(helper_model, api_key=_get_api_key(helper_model), system=system)
 
     _current_family = family
     log.info(
-        "DSPy LMs initialised - family=%s primary=%s sub=%s helper=%s",
-        family, primary_model, sub_model, helper_model,
+        "DSPy LMs initialised - family=%s primary=%s sub=%s helper=%s date=%s",
+        family, primary_model, sub_model, helper_model, today,
     )
     return _primary_lm, _sub_lm, _helper_lm
 
