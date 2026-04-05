@@ -15,8 +15,12 @@ import aiohttp
 import dspy
 from exa_py import AsyncExa
 
+from .costs import UsageRecorder
 from .settings import (
+    BRAVE_SEARCH_COST_USD,
     DEFAULT_MODEL_FAMILY,
+    EXA_CONTENTS_COST_USD,
+    EXA_SEARCH_COST_USD,
     MAX_PARALLEL_SEARCHES,
     MODEL_FAMILIES,
     get_env,
@@ -48,6 +52,17 @@ _sub_lm: dspy.LM | None = None
 _helper_lm: dspy.LM | None = None
 
 
+class TrackingLM(dspy.LM):
+    def __init__(self, *args, usage_recorder: UsageRecorder | None = None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._usage_recorder = usage_recorder
+
+    def update_history(self, entry):
+        super().update_history(entry)
+        if self._usage_recorder is not None:
+            self._usage_recorder.record_entry(self.model, entry)
+
+
 def _get_api_key(model: str) -> str:
     if model.startswith("anthropic/"):
         return _anthropic_key
@@ -56,7 +71,16 @@ def _get_api_key(model: str) -> str:
     return _anthropic_key
 
 
-def configure_lms(family: str = DEFAULT_MODEL_FAMILY) -> tuple[dspy.LM, dspy.LM, dspy.LM]:
+def _make_lm(model: str, usage_recorder: UsageRecorder | None = None) -> dspy.LM:
+    if usage_recorder is not None:
+        return TrackingLM(model, api_key=_get_api_key(model), usage_recorder=usage_recorder)
+    return dspy.LM(model, api_key=_get_api_key(model))
+
+
+def configure_lms(
+    family: str = DEFAULT_MODEL_FAMILY,
+    usage_recorder: UsageRecorder | None = None,
+) -> tuple[dspy.LM, dspy.LM, dspy.LM]:
     """Return (primary_lm, sub_lm, helper_lm) for the given model family.
 
     Never calls dspy.configure() — all modules have their LMs set explicitly
@@ -73,9 +97,9 @@ def configure_lms(family: str = DEFAULT_MODEL_FAMILY) -> tuple[dspy.LM, dspy.LM,
     sub_model = cfg["sub"]
     helper_model = cfg["helper"]
 
-    _primary_lm = dspy.LM(primary_model, api_key=_get_api_key(primary_model))
-    _sub_lm = dspy.LM(sub_model, api_key=_get_api_key(sub_model))
-    _helper_lm = dspy.LM(helper_model, api_key=_get_api_key(helper_model))
+    _primary_lm = _make_lm(primary_model, usage_recorder=usage_recorder)
+    _sub_lm = _make_lm(sub_model, usage_recorder=usage_recorder)
+    _helper_lm = _make_lm(helper_model, usage_recorder=usage_recorder)
 
     _current_family = family
     log.info(
@@ -93,7 +117,10 @@ dspy.configure(lm=_primary_lm)
 # ── Async search implementations ──────────────────────────────────────────────
 # Defined before _build_modules so the sync wrappers are available as tool refs.
 
-async def _async_search_exa(queries: list[str]) -> str:
+async def _async_search_exa(
+    queries: list[str],
+    usage_recorder: UsageRecorder | None = None,
+) -> str:
     """Search via Exa for multiple queries in parallel."""
     async_exa = AsyncExa(api_key=_exa_api_key)
     tasks = [
@@ -106,11 +133,13 @@ async def _async_search_exa(queries: list[str]) -> str:
         for q in queries[:MAX_PARALLEL_SEARCHES]
     ]
     responses = await asyncio.gather(*tasks, return_exceptions=True)
+    successful_calls = 0
     results: list[dict] = []
     for resp in responses:
         if isinstance(resp, Exception):
             log.warning("Exa search error: %s", resp)
             continue
+        successful_calls += 1
         for r in resp.results:
             results.append({
                 "title": r.title or "",
@@ -118,10 +147,19 @@ async def _async_search_exa(queries: list[str]) -> str:
                 "snippet": " ".join(r.highlights or []),
                 "source": "exa",
             })
+    if usage_recorder is not None and successful_calls:
+        usage_recorder.record_cost(
+            "exa/search",
+            cost_usd=successful_calls * EXA_SEARCH_COST_USD,
+            call_count=successful_calls,
+        )
     return json.dumps(results)
 
 
-async def _async_search_brave(queries: list[str]) -> str:
+async def _async_search_brave(
+    queries: list[str],
+    usage_recorder: UsageRecorder | None = None,
+) -> str:
     """Search via Brave for multiple queries in parallel."""
     api_key = _brave_api_key
     if not api_key:
@@ -129,7 +167,7 @@ async def _async_search_brave(queries: list[str]) -> str:
         return json.dumps([])
 
     async with aiohttp.ClientSession() as session:
-        async def _one(q: str) -> list[dict]:
+        async def _one(q: str) -> dict[str, Any]:
             try:
                 async with session.get(
                     "https://api.search.brave.com/res/v1/web/search",
@@ -139,22 +177,29 @@ async def _async_search_brave(queries: list[str]) -> str:
                         "Accept": "application/json",
                     },
                 ) as r:
+                    r.raise_for_status()
                     data = await r.json()
-                    return data.get("web", {}).get("results", [])
+                    return {
+                        "ok": True,
+                        "results": data.get("web", {}).get("results", []),
+                    }
             except Exception as exc:
                 log.warning("Brave search error for %r: %s", q, exc)
-                return []
+                return {"ok": False, "results": []}
 
         all_results = await asyncio.gather(
             *[_one(q) for q in queries[:MAX_PARALLEL_SEARCHES]],
             return_exceptions=True,
         )
 
+    successful_calls = 0
     results: list[dict] = []
     for batch in all_results:
         if isinstance(batch, Exception):
             continue
-        for r in batch:
+        if batch.get("ok"):
+            successful_calls += 1
+        for r in batch.get("results", []):
             snippet = r.get("description", "") + " " + " ".join(r.get("extra_snippets", []))
             results.append({
                 "title": r.get("title", ""),
@@ -162,10 +207,19 @@ async def _async_search_brave(queries: list[str]) -> str:
                 "snippet": snippet.strip(),
                 "source": "brave",
             })
+    if usage_recorder is not None and successful_calls:
+        usage_recorder.record_cost(
+            "brave/search",
+            cost_usd=successful_calls * BRAVE_SEARCH_COST_USD,
+            call_count=successful_calls,
+        )
     return json.dumps(results)
 
 
-async def _async_get_page_contents(urls: list[str]) -> str:
+async def _async_get_page_contents(
+    urls: list[str],
+    usage_recorder: UsageRecorder | None = None,
+) -> str:
     """Fetch full text of specific URLs via Exa."""
     async_exa = AsyncExa(api_key=_exa_api_key)
     tasks = [
@@ -176,17 +230,25 @@ async def _async_get_page_contents(urls: list[str]) -> str:
         for url in urls[:4]
     ]
     responses = await asyncio.gather(*tasks, return_exceptions=True)
+    successful_calls = 0
     results: list[dict] = []
     for resp in responses:
         if isinstance(resp, Exception):
             log.warning("Exa get_contents error: %s", resp)
             continue
+        successful_calls += 1
         for r in resp.results:
             results.append({
                 "url": r.url or "",
                 "title": r.title or "",
                 "text": (r.text or "")[:8000],
             })
+    if usage_recorder is not None and successful_calls:
+        usage_recorder.record_cost(
+            "exa/get_contents",
+            cost_usd=successful_calls * EXA_CONTENTS_COST_USD,
+            call_count=successful_calls,
+        )
     return json.dumps(results)
 
 
@@ -221,8 +283,22 @@ def get_page_contents(urls: list[str]) -> str:
 
 # ── DSPy module factories (rebuilt per request when family changes) ────────────
 
-def _build_modules(primary_lm: dspy.LM, sub_lm: dspy.LM, helper_lm: dspy.LM) -> dict[str, Any]:
+def _build_modules(
+    primary_lm: dspy.LM,
+    sub_lm: dspy.LM,
+    helper_lm: dspy.LM,
+    usage_recorder: UsageRecorder | None = None,
+) -> dict[str, Any]:
     """Build all DSPy modules wired to the correct LMs via set_lm()."""
+
+    def _search_exa_parallel_tracked(queries: list[str]) -> str:
+        return asyncio.run(_async_search_exa(queries, usage_recorder=usage_recorder))
+
+    def _search_brave_parallel_tracked(queries: list[str]) -> str:
+        return asyncio.run(_async_search_brave(queries, usage_recorder=usage_recorder))
+
+    def _get_page_contents_tracked(urls: list[str]) -> str:
+        return asyncio.run(_async_get_page_contents(urls, usage_recorder=usage_recorder))
 
     _parse_query = dspy.ChainOfThought(ParseQuery)
     _parse_query.set_lm(primary_lm)
@@ -295,9 +371,9 @@ def _build_modules(primary_lm: dspy.LM, sub_lm: dspy.LM, helper_lm: dspy.LM) -> 
     _verify_agent = dspy.ReAct(
         VerifyProposal,
         tools=[
-            search_exa_parallel,
-            search_brave_parallel,
-            get_page_contents,
+            _search_exa_parallel_tracked,
+            _search_brave_parallel_tracked,
+            _get_page_contents_tracked,
             _verify_single_criterion,
         ],
         max_iters=8,
@@ -307,9 +383,9 @@ def _build_modules(primary_lm: dspy.LM, sub_lm: dspy.LM, helper_lm: dspy.LM) -> 
     _enrich_agent = dspy.ReAct(
         EnrichProposal,
         tools=[
-            search_exa_parallel,
-            search_brave_parallel,
-            get_page_contents,
+            _search_exa_parallel_tracked,
+            _search_brave_parallel_tracked,
+            _get_page_contents_tracked,
             _extract_single_field,
         ],
         max_iters=8,
@@ -332,6 +408,15 @@ def _build_modules(primary_lm: dspy.LM, sub_lm: dspy.LM, helper_lm: dspy.LM) -> 
 # Build initial modules with default family LMs.
 _modules = _build_modules(_primary_lm, _sub_lm, _helper_lm)  # type: ignore[arg-type]
 _modules_family: str = DEFAULT_MODEL_FAMILY
+
+
+def create_modules(
+    family: str = DEFAULT_MODEL_FAMILY,
+    usage_recorder: UsageRecorder | None = None,
+) -> dict[str, Any]:
+    """Build a fresh set of modules for a single request."""
+    primary_lm, sub_lm, helper_lm = configure_lms(family, usage_recorder=usage_recorder)
+    return _build_modules(primary_lm, sub_lm, helper_lm, usage_recorder=usage_recorder)
 
 
 def get_modules(family: str = DEFAULT_MODEL_FAMILY) -> dict[str, Any]:

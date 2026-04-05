@@ -33,6 +33,8 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from pipeline import parse_webset_query, run_webset
+from pipeline.costs import UsageRecorder, get_cost_totals, summarize_cost_state
+from pipeline.runtime import create_modules
 from pipeline.settings import DEFAULT_RESULT_COUNT, DEFAULT_MODEL_FAMILY, MAX_RESULT_COUNT
 
 
@@ -64,12 +66,37 @@ async def parse_endpoint(payload: ParseRequest):
             "criteria": [],
             "enrichment_fields": [],
             "seed_queries": [],
+            "request_cost_usd": 0.0,
+            "all_time_cost_usd": float(get_cost_totals().get("total_cost_usd", 0.0)),
+            "all_time_breakdown": summarize_cost_state(get_cost_totals())["breakdown"],
         }
 
-    return await parse_webset_query(
+    usage_recorder = UsageRecorder()
+    parsed = await parse_webset_query(
         query=query,
         model_family=payload.model_family.strip() or DEFAULT_MODEL_FAMILY,
+        modules=create_modules(
+            payload.model_family.strip() or DEFAULT_MODEL_FAMILY,
+            usage_recorder=usage_recorder,
+        ),
     )
+    totals = summarize_cost_state(get_cost_totals())
+    return {
+        **parsed,
+        "request_cost_usd": float(usage_recorder.snapshot().get("current_run_cost_usd", 0.0)),
+        "all_time_cost_usd": totals["total_cost_usd"],
+        "all_time_breakdown": totals["breakdown"],
+    }
+
+
+@app.get("/api/costs")
+async def costs_endpoint():
+    totals = summarize_cost_state(get_cost_totals())
+    return {
+        "all_time_cost_usd": totals["total_cost_usd"],
+        "all_time_tokens": totals["total_tokens"],
+        "all_time_breakdown": totals["breakdown"],
+    }
 
 
 @app.websocket("/ws")

@@ -45,3 +45,7 @@ static/index.html
 # OS
 .DS_Store
 Thumbs.db
+
+# Runtime usage ledger
+pipeline/usage_totals.json
+pipeline/usage_totals.tmp

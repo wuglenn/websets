@@ -20,10 +20,12 @@ from typing import Any, AsyncGenerator
 
 import dspy
 
+from .costs import UsageRecorder, get_cost_totals, summarize_cost_state
 from .models import Criterion, Evidence, Proposal
 from .runtime import (
     _async_search_brave,
     _async_search_exa,
+    create_modules,
     get_modules,
 )
 from .settings import (
@@ -76,6 +78,26 @@ async def run_webset(
     pipeline_start = time.perf_counter()
     log.info("run_webset - query=%r count=%d family=%s", query, count, model_family)
     current_date = _current_date_text()
+    loop = asyncio.get_running_loop()
+    event_queue: asyncio.Queue[dict] = asyncio.Queue()
+
+    def _push_cost_update(payload: dict[str, Any]) -> None:
+        try:
+            loop.call_soon_threadsafe(event_queue.put_nowait, {"type": "cost", **payload})
+        except RuntimeError:
+            pass
+
+    usage_recorder = UsageRecorder(on_update=_push_cost_update)
+    modules = create_modules(model_family, usage_recorder=usage_recorder)
+
+    initial_costs = summarize_cost_state(get_cost_totals())
+    yield {
+        "type": "cost",
+        "current_run_cost_usd": 0.0,
+        "current_run_breakdown": [],
+        "all_time_cost_usd": initial_costs["total_cost_usd"],
+        "all_time_breakdown": initial_costs["breakdown"],
+    }
 
     # ── 1. Parse query ────────────────────────────────────────────────────────
     yield {"type": "status", "message": "Parsing query…"}
@@ -86,6 +108,7 @@ async def run_webset(
             criteria_override=criteria_override,
             enrichment_override=enrichment_override,
             current_date=current_date,
+            modules=modules,
         )
     except Exception as exc:
         log.exception("Query parsing failed: %s", exc)
@@ -101,13 +124,9 @@ async def run_webset(
 
     yield {"type": "parsed", **parsed_payload}
 
-    modules = get_modules(model_family)
-    loop = asyncio.get_running_loop()
-
     # ── 2. Set up inter-loop queues ────────────────────────────────────────────
     proposal_queue: asyncio.Queue[Any] = asyncio.Queue()   # Proposal | _DONE
     verified_queue: asyncio.Queue[Any] = asyncio.Queue()   # Proposal | _DONE
-    event_queue: asyncio.Queue[dict] = asyncio.Queue()
 
     # ── 3. Run 3 loops concurrently ────────────────────────────────────────────
     async def _run_all() -> None:
@@ -120,6 +139,7 @@ async def run_webset(
                 seed_queries=seed_queries,
                 count=count,
                 current_date=current_date,
+                usage_recorder=usage_recorder,
                 proposal_queue=proposal_queue,
                 event_queue=event_queue,
             )),
@@ -150,8 +170,8 @@ async def run_webset(
     all_task = asyncio.create_task(_run_all())
 
     # Drain event_queue while the pipeline runs
-    matched = 0
-    total = 0
+    seen_proposal_ids: set[str] = set()
+    matched_proposal_ids: set[str] = set()
     try:
         while not all_task.done() or not event_queue.empty():
             try:
@@ -163,9 +183,13 @@ async def run_webset(
                 continue
 
             if event.get("type") == "proposal":
-                total += 1
-                if event.get("status") == "matched":
-                    matched += 1
+                proposal_id = str(event.get("proposal_id", "") or "")
+                if proposal_id:
+                    seen_proposal_ids.add(proposal_id)
+                    if event.get("status") == "matched":
+                        matched_proposal_ids.add(proposal_id)
+                    else:
+                        matched_proposal_ids.discard(proposal_id)
 
             yield event
 
@@ -187,6 +211,8 @@ async def run_webset(
         if not all_task.done():
             all_task.cancel()
 
+    total = len(seen_proposal_ids)
+    matched = len(matched_proposal_ids)
     elapsed = time.perf_counter() - pipeline_start
     log.info("run_webset complete - matched=%d/%d total_time=%.2fs", matched, total, elapsed)
     yield {"type": "done", "total": total, "matched": matched}
@@ -200,13 +226,14 @@ async def parse_webset_query(
     criteria_override: list[str] | None = None,
     enrichment_override: list[str] | None = None,
     current_date: str | None = None,
+    modules: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Parse a natural-language query into a Websets configuration."""
 
     current_date = current_date or _current_date_text()
     log.info("parse_webset_query - query=%r family=%s", query, model_family)
 
-    modules = get_modules(model_family)
+    modules = modules or get_modules(model_family)
     loop = asyncio.get_running_loop()
     parsed = await loop.run_in_executor(
         None,
@@ -239,6 +266,7 @@ async def _proposal_loop(
     seed_queries: list[str],
     count: int,
     current_date: str,
+    usage_recorder: UsageRecorder | None,
     proposal_queue: asyncio.Queue,
     event_queue: asyncio.Queue,
 ) -> None:
@@ -290,8 +318,8 @@ async def _proposal_loop(
         # Run Exa and Brave searches in parallel
         try:
             exa_json, brave_json = await asyncio.gather(
-                _async_search_exa(current_queries),
-                _async_search_brave(current_queries),
+                _async_search_exa(current_queries, usage_recorder=usage_recorder),
+                _async_search_brave(current_queries, usage_recorder=usage_recorder),
                 return_exceptions=True,
             )
             combined: list[dict] = []

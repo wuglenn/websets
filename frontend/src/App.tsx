@@ -15,7 +15,26 @@ type ParsedEvent = {
   seed_queries: string[]
 }
 
-type ParsePreview = Omit<ParsedEvent, 'type'>
+type ParsePreview = Omit<ParsedEvent, 'type'> & {
+  request_cost_usd?: number
+  all_time_cost_usd?: number
+  all_time_breakdown?: CostBreakdownItem[]
+}
+
+type CostBreakdownItem = {
+  source: string
+  call_count: number
+  total_tokens: number
+  cost_usd: number
+}
+
+type CostEvent = {
+  type: 'cost'
+  current_run_cost_usd: number
+  all_time_cost_usd: number
+  current_run_breakdown?: CostBreakdownItem[]
+  all_time_breakdown?: CostBreakdownItem[]
+}
 
 type ArticleRef = {
   url: string
@@ -63,11 +82,7 @@ type CellModalState =
 
 const MAX_RESULT_COUNT = 50
 const PARSE_DEBOUNCE_MS = 500
-
-const MODEL_FAMILIES = [
-  { value: 'claude', label: 'Claude (Sonnet / Haiku)' },
-  { value: 'gpt', label: 'GPT (5.4-mini / 5.4-nano)' },
-]
+const MODEL_FAMILY = 'gpt'
 
 // ── Helpers ────────────────────────────────────────────────────────────────
 
@@ -149,6 +164,27 @@ function countLabel(count: number, noun = 'source') {
   return `${count} ${noun}${count === 1 ? '' : 's'}`
 }
 
+function formatUsd(value: number) {
+  if (!Number.isFinite(value) || value <= 0) return '$0.00'
+  if (value < 1) return `$${value.toFixed(4)}`
+  return `$${value.toFixed(2)}`
+}
+
+function sourceLabel(source: string) {
+  switch (source) {
+    case 'exa/search':
+      return 'Exa search'
+    case 'exa/get_contents':
+      return 'Exa contents'
+    case 'brave/search':
+      return 'Brave search'
+    case 'openai/gpt-5.4-nano':
+      return 'GPT-5.4-nano'
+    default:
+      return source
+  }
+}
+
 // ── Tiny UI primitives ─────────────────────────────────────────────────────
 
 function StatusDot({ status }: { status: ProposalRow['status'] }) {
@@ -189,6 +225,36 @@ function SourceList({ articles }: { articles?: ArticleRef[] }) {
             <span className="mt-1 block truncate text-[11px] text-gray-400">{article.url}</span>
           )}
         </a>
+      ))}
+    </div>
+  )
+}
+
+function CostBreakdownList({
+  items,
+  emptyLabel,
+}: {
+  items: CostBreakdownItem[]
+  emptyLabel: string
+}) {
+  if (!items.length) {
+    return <p className="text-[11px] text-gray-400">{emptyLabel}</p>
+  }
+
+  return (
+    <div className="flex flex-col gap-1.5">
+      {items.map((item) => (
+        <div key={item.source} className="flex items-start justify-between gap-3 text-[11px]">
+          <div className="min-w-0">
+            <div className="truncate text-gray-600">{sourceLabel(item.source)}</div>
+            <div className="text-[10px] text-gray-400">
+              {item.call_count} call{item.call_count === 1 ? '' : 's'}
+            </div>
+          </div>
+          <div className="flex-shrink-0 tabular-nums text-gray-700">
+            {formatUsd(item.cost_usd)}
+          </div>
+        </div>
       ))}
     </div>
   )
@@ -377,7 +443,6 @@ function EditableList({
 export default function App() {
   const [query, setQuery] = useState('')
   const [count, setCount] = useState(10)
-  const [modelFamily, setModelFamily] = useState('gpt')
   const [phase, setPhase] = useState<Phase>('idle')
   const [statusMsg, setStatusMsg] = useState('')
   const [entityType, setEntityType] = useState('')
@@ -386,6 +451,10 @@ export default function App() {
   const [enrichmentDraft, setEnrichmentDraft] = useState<string[]>([])
   const [isParsingDrafts, setIsParsingDrafts] = useState(false)
   const [selectedCell, setSelectedCell] = useState<CellModalState>(null)
+  const [currentRunCostUsd, setCurrentRunCostUsd] = useState(0)
+  const [allTimeCostUsd, setAllTimeCostUsd] = useState(0)
+  const [currentRunBreakdown, setCurrentRunBreakdown] = useState<CostBreakdownItem[]>([])
+  const [allTimeBreakdown, setAllTimeBreakdown] = useState<CostBreakdownItem[]>([])
 
   const wsRef = useRef<WebSocket | null>(null)
   const parseRequestRef = useRef(0)
@@ -447,6 +516,15 @@ export default function App() {
     ws.onmessage = (e) => {
       const ev = JSON.parse(e.data)
       switch (ev.type) {
+        case 'cost': {
+          const cost = ev as CostEvent
+          setCurrentRunCostUsd(cost.current_run_cost_usd ?? 0)
+          setAllTimeCostUsd(cost.all_time_cost_usd ?? 0)
+          setCurrentRunBreakdown(cost.current_run_breakdown ?? [])
+          setAllTimeBreakdown(cost.all_time_breakdown ?? [])
+          break
+        }
+
         case 'status':
           setStatusMsg(ev.message)
           break
@@ -507,6 +585,31 @@ export default function App() {
     return () => wsRef.current?.close()
   }, []) // eslint-disable-line react-hooks/exhaustive-deps
 
+  useEffect(() => {
+    let cancelled = false
+
+    ;(async () => {
+      try {
+        const response = await fetch('/api/costs')
+        if (!response.ok) return
+        const data = (await response.json()) as {
+          all_time_cost_usd?: number
+          all_time_breakdown?: CostBreakdownItem[]
+        }
+        if (!cancelled && typeof data.all_time_cost_usd === 'number') {
+          setAllTimeCostUsd(data.all_time_cost_usd)
+          setAllTimeBreakdown(data.all_time_breakdown ?? [])
+        }
+      } catch {
+        // Keep the sidebar quiet if the totals endpoint is unavailable.
+      }
+    })()
+
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
   // ── Run / Stop ─────────────────────────────────────────────────────────
 
   useEffect(() => {
@@ -535,7 +638,7 @@ export default function App() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             query: trimmedQuery,
-            model_family: modelFamily,
+            model_family: MODEL_FAMILY,
           }),
           signal: controller.signal,
         })
@@ -550,6 +653,10 @@ export default function App() {
         setEntityType(parsed.entity_type ?? '')
         setCriteriaDraft(parsed.criteria ?? [])
         setEnrichmentDraft(parsed.enrichment_fields ?? [])
+        if (typeof parsed.all_time_cost_usd === 'number') {
+          setAllTimeCostUsd(parsed.all_time_cost_usd)
+          setAllTimeBreakdown(parsed.all_time_breakdown ?? [])
+        }
       } catch (error) {
         if (controller.signal.aborted || parseRequestRef.current !== requestId) return
         console.error('Failed to generate criteria/enrichment from query', error)
@@ -564,7 +671,7 @@ export default function App() {
       controller.abort()
       window.clearTimeout(timeoutId)
     }
-  }, [query, modelFamily, isRunning])
+  }, [query, isRunning])
 
   const run = useCallback(() => {
     if (!query.trim() || isRunning) return
@@ -574,11 +681,13 @@ export default function App() {
     setEntityType('')
     setProposals([])
     setSelectedCell(null)
+    setCurrentRunCostUsd(0)
+    setCurrentRunBreakdown([])
 
     const payload = {
       query: query.trim(),
       count,
-      model_family: modelFamily,
+      model_family: MODEL_FAMILY,
       ...(criteriaDraft.length > 0 && { criteria: criteriaDraft }),
       ...(enrichmentDraft.length > 0 && { enrichment_fields: enrichmentDraft }),
     }
@@ -587,7 +696,7 @@ export default function App() {
     const ws = connect()
     if (ws.readyState === WebSocket.OPEN) send(ws)
     else ws.addEventListener('open', () => send(ws), { once: true })
-  }, [query, count, modelFamily, criteriaDraft, enrichmentDraft, isRunning, connect])
+  }, [query, count, criteriaDraft, enrichmentDraft, isRunning, connect])
 
   const stop = useCallback(() => wsRef.current?.close(), [])
 
@@ -750,52 +859,28 @@ export default function App() {
 
         {/* Controls */}
         <div className="px-4 py-3 border-b border-gray-100 flex-shrink-0 flex flex-col gap-2.5">
-          {/* Model + Count row */}
-          <div className="flex items-center gap-2">
-            <div className="flex-1 min-w-0">
-              <label className="text-[10px] font-semibold uppercase tracking-wider text-gray-400 block mb-1">
-                Model
-              </label>
-              <select
-                value={modelFamily}
-                onChange={(e) => setModelFamily(e.target.value)}
-                disabled={isRunning}
-                className={cn(
-                  'w-full rounded border border-gray-200 bg-gray-50 px-2 py-1.5',
-                  'text-[12px] text-gray-700',
-                  'focus:outline-none focus:ring-1 focus:ring-gray-300',
-                  'disabled:opacity-40 disabled:cursor-not-allowed',
-                )}
-              >
-                {MODEL_FAMILIES.map((f) => (
-                  <option key={f.value} value={f.value}>{f.label}</option>
-                ))}
-              </select>
-            </div>
-
-            <div className="flex-shrink-0">
-              <label className="text-[10px] font-semibold uppercase tracking-wider text-gray-400 block mb-1">
-                Count
-              </label>
-              <input
-                type="number"
-                min={1}
-                max={MAX_RESULT_COUNT}
-                value={count}
-                onChange={(e) =>
-                  setCount(Math.max(1, Math.min(MAX_RESULT_COUNT, +e.target.value || 10)))
-                }
-                disabled={isRunning}
-                className={cn(
-                  'w-16 rounded border border-gray-200 bg-gray-50 px-2 py-1.5',
-                  'text-[12px] text-center text-gray-700',
-                  'focus:outline-none focus:ring-1 focus:ring-gray-300',
-                  '[appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none',
-                  '[&::-webkit-inner-spin-button]:appearance-none',
-                  'disabled:opacity-40 disabled:cursor-not-allowed',
-                )}
-              />
-            </div>
+          <div className="flex-shrink-0">
+            <label className="text-[10px] font-semibold uppercase tracking-wider text-gray-400 block mb-1">
+              Count
+            </label>
+            <input
+              type="number"
+              min={1}
+              max={MAX_RESULT_COUNT}
+              value={count}
+              onChange={(e) =>
+                setCount(Math.max(1, Math.min(MAX_RESULT_COUNT, +e.target.value || 10)))
+              }
+              disabled={isRunning}
+              className={cn(
+                'w-16 rounded border border-gray-200 bg-gray-50 px-2 py-1.5',
+                'text-[12px] text-center text-gray-700',
+                'focus:outline-none focus:ring-1 focus:ring-gray-300',
+                '[appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none',
+                '[&::-webkit-inner-spin-button]:appearance-none',
+                'disabled:opacity-40 disabled:cursor-not-allowed',
+              )}
+            />
           </div>
 
           {/* Run / Stop */}
@@ -817,6 +902,44 @@ export default function App() {
               Search
             </button>
           )}
+        </div>
+
+        <div className="px-4 py-3 border-b border-gray-100 flex-shrink-0">
+          <div className="rounded-md border border-gray-200 bg-gray-50 px-3 py-2.5">
+            <p className="text-[10px] font-semibold uppercase tracking-wider text-gray-400">
+              Cost
+            </p>
+            <div className="mt-2 flex items-center justify-between gap-3 text-[12px]">
+              <span className="text-gray-500">Current run</span>
+              <span className="font-medium tabular-nums text-gray-800">
+                {formatUsd(currentRunCostUsd)}
+              </span>
+            </div>
+            <div className="mt-1.5 flex items-center justify-between gap-3 text-[12px]">
+              <span className="text-gray-500">All time</span>
+              <span className="font-medium tabular-nums text-gray-800">
+                {formatUsd(allTimeCostUsd)}
+              </span>
+            </div>
+            <div className="mt-3 border-t border-gray-200 pt-3">
+              <p className="mb-2 text-[10px] font-semibold uppercase tracking-wider text-gray-400">
+                Current run breakdown
+              </p>
+              <CostBreakdownList
+                items={currentRunBreakdown}
+                emptyLabel="No billed calls yet."
+              />
+            </div>
+            <div className="mt-3 border-t border-gray-200 pt-3">
+              <p className="mb-2 text-[10px] font-semibold uppercase tracking-wider text-gray-400">
+                All-time breakdown
+              </p>
+              <CostBreakdownList
+                items={allTimeBreakdown}
+                emptyLabel="No recorded costs yet."
+              />
+            </div>
+          </div>
         </div>
 
         {/* Status */}

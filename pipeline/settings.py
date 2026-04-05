@@ -18,7 +18,7 @@ MODEL_FAMILIES: dict[str, dict[str, str]] = {
         "helper": "anthropic/claude-haiku-4-5-20251001",
     },
     "gpt": {
-        "primary": "openai/gpt-5.4-mini",
+        "primary": "openai/gpt-5.4-nano",
         "sub": "openai/gpt-5.4-nano",
         "helper": "openai/gpt-5.4-nano",
     },
@@ -55,3 +55,17 @@ def require_env(name: str) -> str:
 def get_env(name: str, default: str = "") -> str:
     """Read an optional environment variable."""
     return os.environ.get(name, default)
+
+
+def get_env_float(name: str, default: float) -> float:
+    """Read an optional float environment variable."""
+    try:
+        return float(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+# Default list prices, overridable via env when providers change pricing.
+EXA_SEARCH_COST_USD = get_env_float("EXA_SEARCH_COST_USD", 0.007)
+EXA_CONTENTS_COST_USD = get_env_float("EXA_CONTENTS_COST_USD", 0.001)
+BRAVE_SEARCH_COST_USD = get_env_float("BRAVE_SEARCH_COST_USD", 0.005)
