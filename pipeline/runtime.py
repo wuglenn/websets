@@ -60,7 +60,6 @@ def _get_api_key(model: str) -> str:
 def configure_lms(family: str = DEFAULT_MODEL_FAMILY) -> tuple[dspy.LM, dspy.LM, dspy.LM]:
     """Return (primary_lm, sub_lm, helper_lm) for the given model family.
 
-    Always rebuilds LM objects so the system prompt carries today's date.
     Never calls dspy.configure() — all modules have their LMs set explicitly
     via set_lm() so this is safe to call from async tasks.
     """
@@ -75,24 +74,23 @@ def configure_lms(family: str = DEFAULT_MODEL_FAMILY) -> tuple[dspy.LM, dspy.LM,
     sub_model = cfg["sub"]
     helper_model = cfg["helper"]
 
-    today = date.today().strftime("%B %d, %Y")
-    system = f"Today's date is {today}."
-
-    _primary_lm = dspy.LM(primary_model, api_key=_get_api_key(primary_model), system=system)
-    _sub_lm = dspy.LM(sub_model, api_key=_get_api_key(sub_model), system=system)
-    _helper_lm = dspy.LM(helper_model, api_key=_get_api_key(helper_model), system=system)
+    _primary_lm = dspy.LM(primary_model, api_key=_get_api_key(primary_model))
+    _sub_lm = dspy.LM(sub_model, api_key=_get_api_key(sub_model))
+    _helper_lm = dspy.LM(helper_model, api_key=_get_api_key(helper_model))
 
     _current_family = family
     log.info(
-        "DSPy LMs initialised - family=%s primary=%s sub=%s helper=%s date=%s",
-        family, primary_model, sub_model, helper_model, today,
+        "DSPy LMs initialised - family=%s primary=%s sub=%s helper=%s",
+        family, primary_model, sub_model, helper_model,
     )
     return _primary_lm, _sub_lm, _helper_lm
 
 
-# Initialise LM objects at import time (sync context — safe to configure here).
+# Initialise at import time (sync — safe to call dspy.configure here).
+# The date is baked into the global instructions once at server start.
 _primary_lm, _sub_lm, _helper_lm = configure_lms(DEFAULT_MODEL_FAMILY)
-dspy.configure(lm=_primary_lm)
+_today = date.today().strftime("%B %d, %Y")
+dspy.configure(lm=_primary_lm, instructions=f"Today's date is {_today}.")
 
 # ── Async search implementations ──────────────────────────────────────────────
 # Defined before _build_modules so the sync wrappers are available as tool refs.
